@@ -9,11 +9,16 @@ requests падает с «self-signed certificate in certificate chain». Ко�
 from __future__ import annotations
 
 import ssl
+import time
 from pathlib import Path
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+
+from . import log as _log
+
+log = _log.get("net")
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) BondBoard/1.0"
 DEFAULT_TIMEOUT = 20.0
@@ -85,3 +90,79 @@ def describe_error(exc: BaseException) -> str:
     if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
         return f"HTTP {exc.response.status_code}"
     return f"{type(exc).__name__}: {exc}"
+
+
+# ───────────────────────── перехват ответов сервера ─────────────────────────
+class ResponseError(RuntimeError):
+    """Сервер ответил, но ответ непригоден (не 200, не JSON, не тот формат)."""
+
+
+DUMP_DIR = Path.home() / ".bondboard" / "logs" / "raw"
+DUMP_KEEP = 10          # сколько последних «сырых» ответов хранить
+DUMP_MAX_BYTES = 20_000
+
+
+def _human(n: int) -> str:
+    return f"{n / 1024 / 1024:.2f} МБ" if n >= 1024 * 1024 else f"{n / 1024:.1f} КБ"
+
+
+def dump_raw(what: str, body: str, reason: str) -> Path | None:
+    """Сохраняет начало «плохого» ответа для разбора. Хранится не больше DUMP_KEEP файлов."""
+    try:
+        DUMP_DIR.mkdir(parents=True, exist_ok=True)
+        safe = "".join(c if c.isalnum() else "_" for c in what)[:40]
+        path = DUMP_DIR / f"{time.strftime('%Y%m%d-%H%M%S')}-{safe}.txt"
+        path.write_text(f"# {what}\n# причина: {reason}\n\n{body[:DUMP_MAX_BYTES]}", encoding="utf-8")
+        for old in sorted(DUMP_DIR.glob("*.txt"))[:-DUMP_KEEP]:
+            old.unlink(missing_ok=True)
+        return path
+    except OSError:
+        return None
+
+
+def get_checked(session: requests.Session, url: str, *, what: str, params: dict | None = None,
+                timeout: float = DEFAULT_TIMEOUT, kind: str = "json", headers: dict | None = None):
+    """GET с перехватом ответа: логирует статус/размер/время и проверяет, что пришло
+    именно то, что ждём (JSON-объект или HTML), ДО любой дальнейшей обработки.
+
+    Возвращает dict (kind='json') или str (kind='html'). Бросает requests.RequestException
+    при сетевых сбоях и ResponseError при непригодном ответе.
+    """
+    started = time.perf_counter()
+    try:
+        resp = session.get(url, params=params, timeout=timeout, headers=headers)
+    except requests.RequestException as exc:
+        log.warning("%s: запрос не удался за %.2f с: %s", what, time.perf_counter() - started,
+                    describe_error(exc))
+        raise
+    elapsed = time.perf_counter() - started
+    size = len(resp.content or b"")
+    ctype = (resp.headers.get("content-type") or "").lower()
+    log.info("%s: HTTP %s, %s, %.2f с, %s", what, resp.status_code, _human(size), elapsed,
+             ctype.split(";")[0] or "тип не указан")
+
+    if resp.status_code != 200:
+        dump = dump_raw(what, resp.text, f"HTTP {resp.status_code}")
+        log.error("%s: неожиданный статус %s. Начало ответа: %r (дамп: %s)",
+                  what, resp.status_code, resp.text[:200], dump)
+        raise ResponseError(f"{what}: HTTP {resp.status_code}")
+
+    if kind == "html":
+        return resp.text
+
+    if "json" not in ctype:
+        dump = dump_raw(what, resp.text, f"ожидался JSON, пришло {ctype or 'без типа'}")
+        log.error("%s: ожидался JSON, а пришло %s. Начало: %r (дамп: %s)",
+                  what, ctype or "без Content-Type", resp.text[:200], dump)
+        raise ResponseError(f"{what}: сервер вернул не JSON ({ctype.split(';')[0] or 'без типа'})")
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        dump = dump_raw(what, resp.text, f"битый JSON: {exc}")
+        log.error("%s: битый JSON (%s). Дамп: %s", what, exc, dump)
+        raise ResponseError(f"{what}: битый JSON") from exc
+    if not isinstance(data, dict):
+        dump = dump_raw(what, resp.text, f"JSON не объект: {type(data).__name__}")
+        log.error("%s: JSON не объект, а %s. Дамп: %s", what, type(data).__name__, dump)
+        raise ResponseError(f"{what}: неожиданный формат ответа")
+    return data

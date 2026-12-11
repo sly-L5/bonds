@@ -13,7 +13,10 @@ from datetime import date
 
 import requests
 
-from .net import make_session
+from . import log as _log
+from .net import ResponseError, get_checked, make_session
+
+log = _log.get("moex")
 
 BOARDS = ("TQCB", "TQOB")
 URL = "https://iss.moex.com/iss/engines/stock/markets/bonds/boards/{board}/securities.json"
@@ -32,8 +35,7 @@ MARKET_COLUMNS = (
 FACEUNIT_MAP = {"SUR": "RUB", "RUR": "RUB"}
 
 
-class MoexError(RuntimeError):
-    pass
+MoexError = ResponseError   # совместимость: ошибка ответа MOEX
 
 
 def parse_date(value) -> date | None:
@@ -126,16 +128,8 @@ def _volume(value) -> int | None:
     return int(v) if v is not None and v > 0 else None
 
 
-def _get_json(session: requests.Session, url: str, params: dict) -> dict:
-    try:
-        resp = session.get(url, params=params, timeout=TIMEOUT)
-        resp.raise_for_status()
-        data = resp.json()
-    except ValueError as exc:
-        raise MoexError("MOEX вернул не JSON") from exc
-    if not isinstance(data, dict):
-        raise MoexError("MOEX вернул неожиданный ответ")
-    return data
+def _get_json(session: requests.Session, url: str, params: dict, what: str) -> dict:
+    return get_checked(session, url, params=params, what=what, timeout=TIMEOUT)
 
 
 def fetch_securities(session: requests.Session | None = None) -> dict[str, dict]:
@@ -145,8 +139,10 @@ def fetch_securities(session: requests.Session | None = None) -> dict[str, dict]
     for board in BOARDS:
         payload = _get_json(session, URL.format(board=board), {
             "iss.meta": "off", "iss.only": "securities", "securities.columns": SECURITY_COLUMNS,
-        })
-        result.update(parse_securities(payload))
+        }, f"MOEX справочник {board}")
+        parsed = parse_securities(payload)
+        log.info("MOEX справочник %s: разобрано %d бумаг", board, len(parsed))
+        result.update(parsed)
     if not result:
         raise MoexError("MOEX не вернул ни одной облигации")
     return result
@@ -159,6 +155,8 @@ def fetch_market(session: requests.Session | None = None) -> dict[str, dict]:
     for board in BOARDS:
         payload = _get_json(session, URL.format(board=board), {
             "iss.meta": "off", "iss.only": "marketdata", "marketdata.columns": MARKET_COLUMNS,
-        })
-        result.update(parse_market(payload))
+        }, f"MOEX котировки {board}")
+        parsed = parse_market(payload)
+        log.debug("MOEX котировки %s: разобрано %d записей", board, len(parsed))
+        result.update(parsed)
     return result

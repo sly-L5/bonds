@@ -3,18 +3,21 @@ from __future__ import annotations
 import os
 from datetime import date
 
-from PySide6.QtCore import QByteArray, Qt, QTimer
-from PySide6.QtGui import QAction, QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtCore import QByteArray, Qt, QTimer, QUrl
+from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QHBoxLayout, QHeaderView,
     QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton,
     QTableView, QVBoxLayout, QWidget,
 )
 
+from . import log as log_module
 from . import settings, theme
 from .feed import FeedWorker
 from .ratings import RATING_CHOICES
 from .table_model import COLUMNS, KEYS, BondFilterProxy, BondTableModel
+
+log = log_module.get("ui")
 
 DEFAULT_RATING = "B"
 DEFAULT_YTM = 15.0
@@ -29,8 +32,9 @@ COLUMN_WIDTHS = {
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, demo: bool = False) -> None:
+    def __init__(self, demo: bool = False, log_file=None) -> None:
         super().__init__()
+        self.log_file = log_file
         self.setWindowTitle("BondBoard — облигации")
         self.resize(1500, 820)
         self.demo = demo
@@ -90,6 +94,10 @@ class MainWindow(QMainWindow):
         self.token_btn.setToolTip("Токен Finam (необязателен): ограничивает список бумагами Finam")
         self.token_btn.clicked.connect(self.change_token)
         head.addWidget(self.token_btn)
+        self.log_btn = QPushButton("📄  Лог")
+        self.log_btn.setToolTip("Открыть папку с журналом работы (ответы серверов, отброшенные данные)")
+        self.log_btn.clicked.connect(self._open_log_folder)
+        head.addWidget(self.log_btn)
         layout.addLayout(head)
 
         # ═══════════ ТАБЛИЦА ═══════════
@@ -219,6 +227,7 @@ class MainWindow(QMainWindow):
             self._set_status("warn", "Ничего не выделено для копирования")
             return
         QGuiApplication.clipboard().setText(self._build_tsv(rows, with_headers))
+        log.debug("Скопировано строк: %d", len(rows))
         self._set_status("ok", f"Скопировано строк: {len(rows)}")
 
     def _copy_current_row(self) -> None:
@@ -241,6 +250,11 @@ class MainWindow(QMainWindow):
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
     # ═══════════ ФИЛЬТРЫ ═══════════
+    def _open_log_folder(self) -> None:
+        folder = (self.log_file.parent if self.log_file else log_module.LOG_DIR)
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+            self._set_status("warn", f"Лог: {folder}")
+
     def _on_rating_changed(self, text: str) -> None:
         self.proxy.set_min_rating(None if text == ALL_RATINGS else text)
 
@@ -257,6 +271,7 @@ class MainWindow(QMainWindow):
 
     # ═══════════ ДАННЫЕ ═══════════
     def start_feed(self, force: bool = False) -> None:
+        log.info("Загрузка запущена (полное обновление=%s)", force)
         self.stop_feed()
         self._set_status("busy", "Загрузка…")
         only = [s for s in os.environ.get("BOND_SYMBOLS", "").split(",") if s.strip()]
@@ -294,6 +309,7 @@ class MainWindow(QMainWindow):
         if not ok:
             return
         secret = settings.clean_secret(text)
+        log.info("Токен Finam %s", "изменён" if secret else "удалён")   # сам токен в лог не пишем
         if secret:
             if not settings.save_secret(secret):
                 QMessageBox.warning(self, "BondBoard", "Не удалось сохранить токен на диск. "

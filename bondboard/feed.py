@@ -12,7 +12,11 @@ from . import moex, smartlab
 from .demo import make_demo_bonds, random_quotes
 from .finam_api import FinamClient, FinamError
 from .models import Bond
-from .net import describe_error, make_session
+from . import log as _log
+from .net import ResponseError, describe_error, make_session
+from .validate import QuoteGuard, clean_securities
+
+log = _log.get("feed")
 
 REFRESH_SEC = 10          # период обновления котировок
 RETRY_MIN_SEC = 5         # пауза после ошибки (растёт до RETRY_MAX_SEC)
@@ -44,11 +48,14 @@ def build_bonds(
 
     bonds: list[Bond] = []
     seen_isins: set[str] = set()
+    skipped = {"не в списке Finam": 0, "погашена": 0, "нет цены": 0, "дубль ISIN": 0, "вне BOND_SYMBOLS": 0}
     for secid, sec in securities.items():
         isin = sec.get("isin", "")
         if only_tickers is not None and secid.upper() not in only_tickers:
+            skipped["вне BOND_SYMBOLS"] += 1
             continue
         if isin and isin in seen_isins:      # одна бумага на двух досках — берём первую
+            skipped["дубль ISIN"] += 1
             continue
 
         symbol = f"{secid}@MISX"
@@ -56,6 +63,7 @@ def build_bonds(
         if finam_by_isin is not None:
             asset = finam_by_isin.get(isin)
             if asset is None:
+                skipped["не в списке Finam"] += 1
                 continue
             symbol = str(asset.get("symbol") or symbol)
             name = name or str(asset.get("name") or "")
@@ -63,6 +71,7 @@ def build_bonds(
         sl = sl_data.get(isin, {})
         maturity = sec.get("maturity") or _iso_to_date(sl.get("maturity"))
         if maturity is not None and maturity <= today:
+            skipped["погашена"] += 1
             continue                           # уже погашена
 
         quote = market.get(secid, {})
@@ -85,10 +94,13 @@ def build_bonds(
             updated=quote.get("updated", ""),
         )
         if bond.price is None:                 # нет ни цены, ни котировок — показывать нечего
+            skipped["нет цены"] += 1
             continue
         if isin:
             seen_isins.add(isin)
         bonds.append(bond)
+    log.info("Сборка списка: в таблицу %d бумаг; пропущено: %s", len(bonds),
+             ", ".join(f"{k} {v}" for k, v in skipped.items() if v) or "ничего")
     return bonds
 
 
@@ -115,12 +127,14 @@ class FeedWorker(QThread):
 
     # ---------- основной цикл ----------
     def run(self) -> None:
+        log.info("Поток загрузки запущен (демо=%s, токен Finam=%s)", self.demo, bool(self.secret))
         try:
             if self.demo:
                 self._run_demo()
             else:
                 self._run_live()
         except Exception as exc:  # noqa: BLE001 — поток не должен падать молча
+            log.exception("Необработанный сбой потока загрузки")
             if not self.stopped:
                 self.status.emit("error", f"Сбой загрузки: {type(exc).__name__}: {exc}")
 
@@ -137,7 +151,8 @@ class FeedWorker(QThread):
         while not self.stopped:
             try:
                 return func()
-            except (requests.RequestException, moex.MoexError, smartlab.SmartLabError) as exc:
+            except (requests.RequestException, ResponseError, smartlab.SmartLabError) as exc:
+                log.warning("%s: сбой загрузки, попытка повторить: %s", what, exc)
                 text = describe_error(exc) if isinstance(exc, requests.RequestException) else str(exc)
                 self.status.emit("error", f"{what}: {text}. Повтор через {delay} с…")
                 if self._stop.wait(delay):
@@ -181,11 +196,15 @@ class FeedWorker(QThread):
         securities = self._retry("MOEX", lambda: moex.fetch_securities(session))
         if securities is None:
             return
+        securities, _ = clean_securities(securities)
         market = self._retry("MOEX", lambda: moex.fetch_market(session))
         if market is None:
             return
+        guard = QuoteGuard()
+        market = guard.check(market, "MOEX котировки (первичные)") or {}
 
         bonds = build_bonds(securities, market, sl_data, finam_assets, self.only)
+        log.info("Передаю в таблицу %d бумаг", len(bonds))
         self.loaded.emit(bonds)
         degraded = "недоступен" in sl_note or "показываю все" in finam_note
         self.status.emit("warn" if degraded else "ok", f"{sl_note}{finam_note} · бумаг: {len(bonds)}")
@@ -198,13 +217,18 @@ class FeedWorker(QThread):
         while not self._stop.wait(REFRESH_SEC if not failures else min(RETRY_MIN_SEC * failures, RETRY_MAX_SEC)):
             try:
                 fresh = moex.fetch_market(session)
-            except (requests.RequestException, moex.MoexError) as exc:
+            except (requests.RequestException, ResponseError) as exc:
                 failures += 1
                 text = describe_error(exc) if isinstance(exc, requests.RequestException) else str(exc)
                 self.status.emit("error", f"MOEX: {text}. Показаны последние цены, повторяю…")
                 continue
             failures = 0
-            batch = {secid_to_symbol[s]: q for s, q in fresh.items() if s in secid_to_symbol}
+            checked = guard.check(fresh)
+            if checked is None:
+                self.status.emit("warn", "MOEX вернул неполные данные — оставляю прежние цены")
+                continue
+            batch = {secid_to_symbol[s]: q for s, q in checked.items() if s in secid_to_symbol}
             if batch:
                 self.quotes.emit(batch)
+            log.info("Котировки: в таблицу передано %d обновлений", len(batch))
             self.status.emit("ok", f"Котировки обновлены в {datetime.now():%H:%M:%S}")

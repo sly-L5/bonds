@@ -10,7 +10,10 @@ from PySide6.QtGui import QBrush, QColor, QFont
 
 from . import theme, user_data
 from .models import Bond
+from . import log as _log
 from .ratings import normalize_rating, rating_rank
+
+log = _log.get("table")
 
 # (заголовок, ключ)
 COLUMNS = [
@@ -116,6 +119,7 @@ class BondTableModel(QAbstractTableModel):
 
     # ---------- загрузка / обновление ----------
     def set_bonds(self, bonds: list[Bond]) -> None:
+        log.info("В таблицу загружено %d бумаг", len(bonds))
         self.beginResetModel()
         self._bonds = list(bonds)
         self._flash.clear()
@@ -349,7 +353,9 @@ class BondTableModel(QAbstractTableModel):
 
         if not saved:
             self._user.pop(bond.isin or bond.symbol, None)
-        user_data.save(self._user, self._user_path)
+        if not user_data.save(self._user, self._user_path):
+            log.error("Не удалось сохранить ручные данные в %s", self._user_path)
+        log.info("Ручное изменение: %s %s = %r", bond.isin or bond.symbol, key, value)
         self.dataChanged.emit(index, index)
         return True
 

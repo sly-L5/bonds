@@ -15,7 +15,11 @@ from typing import Callable
 import requests
 from bs4 import BeautifulSoup
 
-from .net import describe_error, make_session
+from . import log as _log
+from .net import ResponseError, describe_error, get_checked, make_session
+from .validate import clean_smartlab
+
+log = _log.get("smartlab")
 from .ratings import normalize_rating
 
 BASE_URL = "https://smart-lab.ru/q/bonds/order_by_val_to_day/desc/"
@@ -139,10 +143,10 @@ def fetch_smartlab_data(progress: Callable[[int, int], None] | None = None,
             break
         url = BASE_URL if page == 1 else f"{BASE_URL}page{page}/"
         try:
-            resp = session.get(url, timeout=30)
-            resp.raise_for_status()
-            data, mapping = parse_page(resp.text, mapping)
-        except (requests.RequestException, SmartLabError) as exc:
+            html = get_checked(session, url, what=f"Smart-Lab стр.{page}", kind="html", timeout=30)
+            data, mapping = parse_page(html, mapping)
+            log.debug("Smart-Lab стр.%d: разобрано %d бумаг", page, len(data))
+        except (requests.RequestException, ResponseError, SmartLabError) as exc:
             last_error = describe_error(exc) if isinstance(exc, requests.RequestException) else str(exc)
             break
 
@@ -156,6 +160,9 @@ def fetch_smartlab_data(progress: Callable[[int, int], None] | None = None,
 
     if not result:
         raise SmartLabError(last_error or "пустой ответ Smart-Lab")
+    if last_error:
+        log.warning("Smart-Lab: загрузка прервана (%s), получено %d бумаг", last_error, len(result))
+    result, _ = clean_smartlab(result)
     return result
 
 
@@ -191,13 +198,17 @@ def load_smartlab(force: bool = False, path: Path = CACHE_PATH,
     """
     cached = _read_cache(path)
     if cached and not force and time.time() - cached[1] < CACHE_TTL_SEC:
+        log.info("Smart-Lab: беру кэш (%d бумаг, возраст %.1f ч)", len(cached[0]),
+                 (time.time() - cached[1]) / 3600)
         return cached[0], "из кэша"
     try:
         data = fetch_smartlab_data(progress, should_stop)
     except SmartLabError:
         if cached:
             hours = (time.time() - cached[1]) / 3600
+            log.warning("Smart-Lab недоступен, использую старый кэш (%.0f ч)", hours)
             return cached[0], f"сайт недоступен, взят старый кэш ({hours:.0f} ч)"
         raise
     _write_cache(path, data)
+    log.info("Smart-Lab: загружено и сохранено в кэш %d бумаг", len(data))
     return data, "загружено"
