@@ -66,10 +66,10 @@ QLineEdit, QComboBox, QDoubleSpinBox, QSpinBox {{
     selection-background-color: {ACCENT};
     selection-color: {BG};
 }}
-QLineEdit:hover, QComboBox:hover, QDoubleSpinBox:hover {{
+QLineEdit:hover, QComboBox:hover, QDoubleSpinBox:hover, QSpinBox:hover {{
     border: 1px solid {ACCENT_DIM};
 }}
-QLineEdit:focus, QComboBox:focus, QDoubleSpinBox:focus {{
+QLineEdit:focus, QComboBox:focus, QDoubleSpinBox:focus, QSpinBox:focus {{
     border: 1px solid {ACCENT};
 }}
 QComboBox::drop-down {{
@@ -93,17 +93,17 @@ QComboBox QAbstractItemView {{
     selection-color: {TEXT};
     outline: none;
 }}
-QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button, QSpinBox::up-button, QSpinBox::down-button {{
     background-color: transparent;
     border: none;
     width: 14px;
 }}
-QDoubleSpinBox::up-arrow {{
+QDoubleSpinBox::up-arrow, QSpinBox::up-arrow {{
     border-left: 3px solid transparent;
     border-right: 3px solid transparent;
     border-bottom: 4px solid {TEXT_DIM};
 }}
-QDoubleSpinBox::down-arrow {{
+QDoubleSpinBox::down-arrow, QSpinBox::down-arrow {{
     border-left: 3px solid transparent;
     border-right: 3px solid transparent;
     border-top: 4px solid {TEXT_DIM};

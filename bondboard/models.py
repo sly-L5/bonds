@@ -42,9 +42,6 @@ class Bond:
     rating: str = ""
     manual_rating: str = ""
 
-    # Вводится вручную
-    quantity: int | None = None
-
     # Вычисляемое (обновляется в recalc)
     ytm: float | None = None
     ytm_source: str = ""

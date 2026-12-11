@@ -8,7 +8,7 @@ from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication, QKeySequen
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QHBoxLayout, QHeaderView,
     QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton,
-    QTableView, QVBoxLayout, QWidget,
+    QSpinBox, QTableView, QVBoxLayout, QWidget,
 )
 
 from . import log as log_module
@@ -21,10 +21,11 @@ log = log_module.get("ui")
 
 DEFAULT_RATING = "B"
 DEFAULT_YTM = 15.0
+MAX_MONTHS = 1200
 ALL_RATINGS = "(все)"
 
 COLUMN_WIDTHS = {
-    "name": 210, "isin": 125, "rating": 80, "quantity": 100, "maturity": 105, "months": 60,
+    "name": 210, "isin": 125, "rating": 80, "maturity": 105, "months": 60,
     "ytm": 165, "real_yield": 95, "coupon_rate": 90, "freq": 120, "face_value": 85,
     "face_unit": 70, "last": 90, "change_pct": 80, "bid": 90, "bid_volume": 80,
     "ask": 90, "ask_volume": 80, "updated": 90,
@@ -52,6 +53,8 @@ class MainWindow(QMainWindow):
         # ═══════════ ШАПКА ═══════════
         head = QHBoxLayout()
         head.setSpacing(10)
+        filters = QHBoxLayout()
+        filters.setSpacing(10)
         titles = QVBoxLayout()
         titles.setSpacing(0)
         titles.addWidget(QLabel("Облигации", objectName="title"))
@@ -65,17 +68,17 @@ class MainWindow(QMainWindow):
         self.search.setFixedWidth(260)
         head.addWidget(self.search)
 
-        head.addWidget(QLabel("Рейтинг от:"))
+        filters.addWidget(QLabel("Рейтинг от:"))
         self.rating_filter = QComboBox()
         self.rating_filter.addItems([ALL_RATINGS, *RATING_CHOICES])
         self.rating_filter.setFixedWidth(95)
-        head.addWidget(self.rating_filter)
+        filters.addWidget(self.rating_filter)
 
         self.unrated_box = QCheckBox("без рейтинга")
         self.unrated_box.setToolTip("Показывать бумаги, у которых рейтинг неизвестен")
-        head.addWidget(self.unrated_box)
+        filters.addWidget(self.unrated_box)
 
-        head.addWidget(QLabel("YTM ≥"))
+        filters.addWidget(QLabel("YTM ≥"))
         self.ytm_filter = QDoubleSpinBox()
         self.ytm_filter.setRange(0.0, 500.0)
         self.ytm_filter.setSingleStep(0.5)
@@ -83,7 +86,22 @@ class MainWindow(QMainWindow):
         self.ytm_filter.setSuffix(" %")
         self.ytm_filter.setFixedWidth(95)
         self.ytm_filter.setToolTip("0 — не фильтровать по доходности")
-        head.addWidget(self.ytm_filter)
+        filters.addWidget(self.ytm_filter)
+
+        filters.addWidget(QLabel("Мес. до погашения от"))
+        self.months_min = QSpinBox()
+        self.months_min.setRange(0, MAX_MONTHS)
+        self.months_min.setFixedWidth(80)
+        self.months_min.setToolTip("Не меньше стольких месяцев до погашения (0 — без ограничения)")
+        filters.addWidget(self.months_min)
+        filters.addWidget(QLabel("до"))
+        self.months_max = QSpinBox()
+        self.months_max.setRange(0, MAX_MONTHS)
+        self.months_max.setSpecialValueText("∞")
+        self.months_max.setFixedWidth(80)
+        self.months_max.setToolTip("Не больше стольких месяцев до погашения (∞ — без ограничения)")
+        filters.addWidget(self.months_max)
+        filters.addStretch(1)
 
         self.reload_btn = QPushButton("↻  Обновить")
         self.reload_btn.setToolTip("Перезагрузить всё, включая рейтинги Smart-Lab (F5)")
@@ -99,6 +117,7 @@ class MainWindow(QMainWindow):
         self.log_btn.clicked.connect(self._open_log_folder)
         head.addWidget(self.log_btn)
         layout.addLayout(head)
+        layout.addLayout(filters)
 
         # ═══════════ ТАБЛИЦА ═══════════
         self.model = BondTableModel()
@@ -158,6 +177,8 @@ class MainWindow(QMainWindow):
         self.rating_filter.currentTextChanged.connect(self._on_rating_changed)
         self.unrated_box.toggled.connect(self.proxy.set_show_unrated)
         self.ytm_filter.valueChanged.connect(self.proxy.set_min_ytm)
+        self.months_min.valueChanged.connect(self._on_months_changed)
+        self.months_max.valueChanged.connect(self._on_months_changed)
 
         self._update_subtitle()
         self.start_feed()
@@ -174,10 +195,13 @@ class MainWindow(QMainWindow):
             ytm = DEFAULT_YTM
         self.ytm_filter.setValue(min(max(ytm, 0.0), 500.0))
         self.unrated_box.setChecked(bool(ui.get("show_unrated", True)))
+        self.months_min.setValue(self._int_in_range(ui.get("min_months"), 0, MAX_MONTHS))
+        self.months_max.setValue(self._int_in_range(ui.get("max_months"), 0, MAX_MONTHS))
 
         self.proxy.set_min_rating(None if rating == ALL_RATINGS else rating)
         self.proxy.set_min_ytm(self.ytm_filter.value())
         self.proxy.set_show_unrated(self.unrated_box.isChecked())
+        self._on_months_changed()
 
         geometry = ui.get("geometry")
         if isinstance(geometry, str):
@@ -188,6 +212,8 @@ class MainWindow(QMainWindow):
             "min_rating": self.rating_filter.currentText(),
             "min_ytm": self.ytm_filter.value(),
             "show_unrated": self.unrated_box.isChecked(),
+            "min_months": self.months_min.value(),
+            "max_months": self.months_max.value(),
             "geometry": bytes(self.saveGeometry().toBase64()).decode("ascii"),
         })
 
@@ -254,6 +280,16 @@ class MainWindow(QMainWindow):
         folder = (self.log_file.parent if self.log_file else log_module.LOG_DIR)
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
             self._set_status("warn", f"Лог: {folder}")
+
+    @staticmethod
+    def _int_in_range(value, low: int, high: int) -> int:
+        try:
+            return min(max(int(value), low), high)
+        except (TypeError, ValueError):
+            return low
+
+    def _on_months_changed(self, *_) -> None:
+        self.proxy.set_months_range(self.months_min.value(), self.months_max.value())
 
     def _on_rating_changed(self, text: str) -> None:
         self.proxy.set_min_rating(None if text == ALL_RATINGS else text)

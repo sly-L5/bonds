@@ -175,6 +175,19 @@ class BuildBondsTests(unittest.TestCase):
         self.assertIsNotNone(b.ytm)
         self.assertGreater(b.ytm, 10)
 
+    def test_bid_ask_reach_the_bond_when_market_is_open(self):
+        bond = next(b for b in build_bonds(self.sec, self.mkt, self.sl, today=TODAY) if b.isin == "RU000A1038V6")
+        self.assertEqual((bond.bid, bond.ask), (56.7, 56.9))
+        self.assertEqual((bond.bid_volume, bond.ask_volume), (120, 80))
+
+    def test_book_note_when_market_closed(self):
+        from bondboard.feed import book_note
+        closed = {"A": {"bid": None, "ask": None}, "B": {"bid": None, "ask": None}}
+        n, note = book_note(closed)
+        self.assertEqual(n, 0)
+        self.assertIn("торги закрыты", note)
+        self.assertEqual(book_note({"A": {"bid": 99.0, "ask": None}}), (1, ""))
+
     def test_finam_whitelist(self):
         finam = [{"symbol": "SU26238RMFS4@MISX", "isin": "RU000A1038V6", "name": "x"}]
         self.assertEqual(len(build_bonds(self.sec, self.mkt, self.sl, finam, today=TODAY)), 1)
@@ -259,33 +272,50 @@ class TableModelTests(unittest.TestCase):
         self.proxy.set_text("ru2")
         self.assertEqual(self.proxy.rowCount(), 1)
 
+    def test_months_filter(self):
+        from datetime import date, timedelta
+        bonds = self.model.bonds()
+        today = date.today()
+        for b, days in zip(bonds, (100, 400, 1000, 3000)):          # ≈ 3, 13, 32, 98 месяцев
+            b.maturity = today + timedelta(days=days)
+        self.proxy.set_months_range(12, 36)
+        names = {self.proxy.index(r, 0).data() for r in range(self.proxy.rowCount())}
+        self.assertEqual(names, {"B@MISX", "C@MISX"})
+        self.proxy.set_months_range(60, 0)                            # только «от»
+        self.assertEqual(self.proxy.rowCount(), 1)
+        self.proxy.set_months_range(0, 6)                             # только «до»
+        self.assertEqual(self.proxy.rowCount(), 1)
+        self.proxy.set_months_range(0, 0)                             # фильтр выключен
+        self.assertEqual(self.proxy.rowCount(), 4)
+        bonds[0].maturity = None                                      # без даты погашения — не проходит
+        self.proxy.set_months_range(1, 0)
+        self.assertEqual(self.proxy.rowCount(), 3)
+
     def test_quote_batch_updates_and_flash(self):
         self.model.update_quotes({"A@MISX": {"last": 80.0, "ask": 80.0}, "NOPE@MISX": {"last": 1.0}})
         self.assertEqual(self.model.bonds()[0].last, 80.0)
         self.assertIn("A@MISX", self.model._flash)
 
-    def test_edit_quantity_and_rating_persist(self):
+    def test_edit_rating_persists(self):
         from bondboard.table_model import KEYS
-        q = self.model.index(0, KEYS.index("quantity"))
-        self.assertTrue(self.model.setData(q, "1 200"))
-        self.assertEqual(self.model.bonds()[0].quantity, 1200)
-        self.assertFalse(self.model.setData(q, "abc"))
         r = self.model.index(1, KEYS.index("rating"))
         self.assertTrue(self.model.setData(r, "ruA-"))
         self.assertEqual(self.model.bonds()[1].shown_rating, "A-")
+        self.assertEqual(user_data.load(self.upath)["RU2"]["rating"], "A-")
 
-        saved = user_data.load(self.upath)
-        self.assertEqual(saved["RU1"]["quantity"], 1200)
-        self.assertEqual(saved["RU2"]["rating"], "A-")
-
-        # после «перезагрузки» значения подставляются заново
+        # после «перезагрузки» значение подставляется заново
         from bondboard.table_model import BondTableModel
         again = BondTableModel(user_path=self.upath)
-        again.set_bonds([Bond(symbol="A@MISX", isin="RU1", rating="AAA")])
-        self.assertEqual(again.bonds()[0].quantity, 1200)
+        again.set_bonds([Bond(symbol="B@MISX", isin="RU2", rating="B")])
+        self.assertEqual(again.bonds()[0].shown_rating, "A-")
 
         self.assertTrue(self.model.setData(r, ""))                  # пусто → вернуть исходный
         self.assertEqual(self.model.bonds()[1].shown_rating, "B")
+        self.assertNotIn("RU2", user_data.load(self.upath))
+
+    def test_quantity_column_removed(self):
+        from bondboard.table_model import KEYS
+        self.assertNotIn("quantity", KEYS)
 
     def test_sorting_with_missing_values_does_not_crash(self):
         from PySide6.QtCore import Qt

@@ -104,6 +104,14 @@ def build_bonds(
     return bonds
 
 
+def book_note(quotes: dict[str, dict]) -> tuple[int, str]:
+    """Сколько бумаг с заявками (бид/аск) и пояснение для статуса. Вне торгов MOEX их не публикует."""
+    with_book = sum(1 for q in quotes.values() if q.get("bid") or q.get("ask"))
+    if quotes and with_book == 0:
+        return 0, " · торги закрыты: бид/аск не публикуются, цены — последние сделки"
+    return with_book, ""
+
+
 class FeedWorker(QThread):
     loaded = Signal(list)      # list[Bond] — полный список (после загрузки)
     quotes = Signal(dict)      # {symbol: {bid, ask, last, ...}} — обновления котировок
@@ -202,12 +210,16 @@ class FeedWorker(QThread):
             return
         guard = QuoteGuard()
         market = guard.check(market, "MOEX котировки (первичные)") or {}
+        with_book, closed_note = book_note(market)
+        log.info("Бид/аск: есть у %d из %d бумаг%s", with_book, len(market),
+                 "" if with_book else " (торги закрыты или заявок нет)")
 
         bonds = build_bonds(securities, market, sl_data, finam_assets, self.only)
         log.info("Передаю в таблицу %d бумаг", len(bonds))
         self.loaded.emit(bonds)
         degraded = "недоступен" in sl_note or "показываю все" in finam_note
-        self.status.emit("warn" if degraded else "ok", f"{sl_note}{finam_note} · бумаг: {len(bonds)}")
+        self.status.emit("warn" if degraded else "ok",
+                         f"{sl_note}{finam_note} · бумаг: {len(bonds)}{closed_note}")
         if self.stopped:
             return
 
@@ -230,5 +242,7 @@ class FeedWorker(QThread):
             batch = {secid_to_symbol[s]: q for s, q in checked.items() if s in secid_to_symbol}
             if batch:
                 self.quotes.emit(batch)
-            log.info("Котировки: в таблицу передано %d обновлений", len(batch))
-            self.status.emit("ok", f"Котировки обновлены в {datetime.now():%H:%M:%S}")
+            with_book, closed_note = book_note(checked)
+            log.info("Котировки: в таблицу передано %d обновлений; бид/аск есть у %d бумаг",
+                     len(batch), with_book)
+            self.status.emit("ok", f"Котировки обновлены в {datetime.now():%H:%M:%S}{closed_note}")

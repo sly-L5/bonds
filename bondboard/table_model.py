@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import math
-import re
 import time
 from datetime import date
 
@@ -20,7 +19,6 @@ COLUMNS = [
     ("Облигация", "name"),
     ("ISIN", "isin"),
     ("Рейтинг", "rating"),
-    ("Количество", "quantity"),
     ("Погашение", "maturity"),
     ("Мес.", "months"),
     ("Дох. к погашению", "ytm"),
@@ -39,11 +37,11 @@ COLUMNS = [
 ]
 KEYS = [k for _, k in COLUMNS]
 
-NUMERIC = {"quantity", "months", "ytm", "real_yield", "coupon_rate", "face_value", "last",
+NUMERIC = {"months", "ytm", "real_yield", "coupon_rate", "face_value", "last",
            "change_pct", "bid", "bid_volume", "ask", "ask_volume"}
 MONO = NUMERIC | {"isin", "maturity", "updated"}
 MUTED = {"isin", "updated", "face_unit"}
-EDITABLE = {"rating", "quantity"}
+EDITABLE = {"rating"}
 FLASH_KEYS = {"last", "ytm", "bid", "ask", "real_yield"}
 FLASH_SEC = 0.8
 
@@ -55,10 +53,11 @@ TOOLTIPS = {
            "если данных для расчёта нет — берётся оценка MOEX или Smart-Lab.\n"
            "Значения выше 100% не показываются (погашение через дни или дефолтная бумага).",
     "real_yield": "Текущая доходность: годовой купон / цена покупки (аск), %.",
-    "quantity": "Количество бумаг у вас. Двойной щелчок — изменить.",
     "rating": "Рейтинг со Smart-Lab. Двойной щелчок — задать свой (пусто — вернуть исходный).",
-    "bid_volume": "Объём заявок на покупку по лучшей цене (MOEX)",
-    "ask_volume": "Объём заявок на продажу по лучшей цене (MOEX)",
+    "bid": "Лучшая цена покупки (MOEX). Заявки MOEX отдаёт только в часы торгов — вне торгов пусто.",
+    "ask": "Лучшая цена продажи (MOEX). Заявки MOEX отдаёт только в часы торгов — вне торгов пусто.",
+    "bid_volume": "Объём заявок на покупку по лучшей цене (MOEX). Вне торгов пусто.",
+    "ask_volume": "Объём заявок на продажу по лучшей цене (MOEX). Вне торгов пусто.",
     "months": "Полных месяцев до погашения",
     "last": "Цена последней сделки, % от номинала",
 }
@@ -84,17 +83,6 @@ def freq_text(freq) -> str:
     if not freq:
         return "—"
     return FREQ_TEXT.get(freq, f"{freq} раз в год")
-
-
-def parse_quantity(text: str) -> int | None | bool:
-    """'1 200' → 1200; '' → None (очистить); мусор → False."""
-    cleaned = re.sub(r"[\s _,]", "", str(text))
-    if cleaned == "":
-        return None
-    if not cleaned.isdigit():
-        return False
-    value = int(cleaned)
-    return value if value < 10**9 else False
 
 
 class BondTableModel(QAbstractTableModel):
@@ -134,8 +122,6 @@ class BondTableModel(QAbstractTableModel):
     def _apply_user(self, bond: Bond) -> None:
         saved = self._user.get(bond.isin) or self._user.get(bond.symbol) or {}
         bond.manual_rating = normalize_rating(saved.get("rating", ""))
-        qty = saved.get("quantity")
-        bond.quantity = qty if isinstance(qty, int) and not isinstance(qty, bool) and qty >= 0 else None
 
     def update_quotes(self, batch: dict) -> None:
         """Пакетное обновление котировок: одно уведомление на непрерывный блок строк."""
@@ -213,7 +199,7 @@ class BondTableModel(QAbstractTableModel):
             return f"{raw:.2f}%"
         if key == "change_pct":
             return f"{raw:+.2f}%"
-        if key in ("bid_volume", "ask_volume", "quantity", "months"):
+        if key in ("bid_volume", "ask_volume", "months"):
             return fmt_int(raw)
         if key == "maturity":
             return raw.strftime("%d.%m.%Y") if isinstance(raw, date) else str(raw)
@@ -339,15 +325,6 @@ class BondTableModel(QAbstractTableModel):
                 saved["rating"] = text
             else:
                 saved.pop("rating", None)
-        elif key == "quantity":
-            qty = parse_quantity(value)
-            if qty is False:
-                return False
-            bond.quantity = qty
-            if qty is None:
-                saved.pop("quantity", None)
-            else:
-                saved["quantity"] = qty
         else:
             return False
 
@@ -371,6 +348,8 @@ class BondFilterProxy(QSortFilterProxyModel):
         self._min_rank: int | None = None
         self._min_ytm: float | None = None
         self._show_unrated = True
+        self._min_months: int | None = None
+        self._max_months: int | None = None
 
     def _apply(self, **changes) -> None:
         """Меняет параметры фильтра и пересчитывает видимые строки."""
@@ -397,6 +376,10 @@ class BondFilterProxy(QSortFilterProxyModel):
     def set_show_unrated(self, show: bool) -> None:
         self._apply(_show_unrated=show)
 
+    def set_months_range(self, low: int | None, high: int | None) -> None:
+        """Месяцев до погашения: от low до high включительно. 0/None — без границы."""
+        self._apply(_min_months=low or None, _max_months=high or None)
+
     # --- логика ---
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
         model: BondTableModel = self.sourceModel()
@@ -414,4 +397,12 @@ class BondFilterProxy(QSortFilterProxyModel):
             return False
         if self._min_ytm is not None and (bond.ytm is None or bond.ytm < self._min_ytm):
             return False
+        if self._min_months is not None or self._max_months is not None:
+            months = bond.months_to_maturity
+            if months is None:
+                return False
+            if self._min_months is not None and months < self._min_months:
+                return False
+            if self._max_months is not None and months > self._max_months:
+                return False
         return True
