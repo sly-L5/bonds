@@ -20,12 +20,12 @@ def months_left(maturity: date | None, today: date | None = None) -> int | None:
 
 def _solve_bisection(fn, lo: float, hi: float, iterations: int = 160) -> float | None:
     flo, fhi = fn(lo), fn(hi)
-    if not math.isfinite(flo) or not math.isfinite(fhi) or flo * fhi > 0:
+    if math.isnan(flo) or math.isnan(fhi) or flo * fhi > 0:
         return None
     for _ in range(iterations):
         mid = (lo + hi) / 2.0
         fmid = fn(mid)
-        if not math.isfinite(fmid):
+        if math.isnan(fmid):
             return None
         if abs(fmid) < 1e-11:
             return mid
@@ -105,15 +105,19 @@ def yield_to_maturity(
         return ((100.0 / clean_price_pct) ** (1.0 / years) - 1.0) * 100.0
 
     def price_at(period_rate: float) -> float:
-        total = 0.0
-        for dt in payment_dates:
-            exponent = max((dt - today).days / 365.25 * freq, 1e-9)
-            total += coupon_cash / (1.0 + period_rate) ** exponent
-        exponent = (maturity - today).days / 365.25 * freq
-        total += 100.0 / (1.0 + period_rate) ** exponent
-        return total
+        """Приведённая стоимость потока при ставке за период. inf — при переполнении."""
+        try:
+            log_growth = math.log1p(period_rate)
+            total = 0.0
+            for dt in payment_dates:
+                exponent = max((dt - today).days / 365.25 * freq, 1e-9)
+                total += coupon_cash * math.exp(-exponent * log_growth)
+            exponent = (maturity - today).days / 365.25 * freq
+            return total + 100.0 * math.exp(-exponent * log_growth)
+        except (OverflowError, ValueError):
+            return math.inf
 
-    root = _solve_bisection(lambda r: price_at(r) - dirty_price, -0.99, 20.0)
+    root = _solve_bisection(lambda r: price_at(r) - dirty_price, -0.9, 20.0)
     if root is None:
         return None
     return ((1.0 + root) ** freq - 1.0) * 100.0

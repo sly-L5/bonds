@@ -253,4 +253,23 @@ QMenu::item {{
 QMenu::item:selected {{
     background-color: {BG_SELECT};
 }}
+
+/* --- Чекбоксы --- */
+QCheckBox {{
+    spacing: 6px;
+}}
+QCheckBox::indicator {{
+    width: 16px;
+    height: 16px;
+    border: 1px solid {BORDER};
+    border-radius: 4px;
+    background-color: {BG_PANEL};
+}}
+QCheckBox::indicator:hover {{
+    border-color: {ACCENT_DIM};
+}}
+QCheckBox::indicator:checked {{
+    background-color: {ACCENT};
+    border-color: {ACCENT};
+}}
 """

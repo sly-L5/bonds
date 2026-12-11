@@ -1,62 +1,63 @@
 from __future__ import annotations
 
-from datetime import date
-from decimal import Decimal
 import math
+import re
+import time
+from datetime import date
 
-RATING_ORDER = {
-    "AAA": 20, "AA+": 19, "AA": 18, "AA-": 17,
-    "A+": 16,  "A": 15,   "A-": 14,
-    "BBB+": 13, "BBB": 12, "BBB-": 11,
-    "BB+": 10, "BB": 9,   "BB-": 8,
-    "B+": 7,   "B": 6,    "B-": 5,
-    "CCC": 4,  "CC": 3,   "C": 2,  "D": 1,
-}
-
-
-def rating_rank(rating: str) -> int:
-    if not rating:
-        return 0
-    r = str(rating).upper().replace("RU", "").replace(" ", "").strip()
-    return RATING_ORDER.get(r, 0)
-
-
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QTimer
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, Qt, QTimer
 from PySide6.QtGui import QBrush, QColor, QFont
 
 from . import theme, user_data
 from .models import Bond
+from .ratings import normalize_rating, rating_rank
 
-# Добавили колонку "Реал. дох."
+# (заголовок, ключ)
 COLUMNS = [
     ("Облигация", "name"),
     ("ISIN", "isin"),
-    ("Номинал", "face_value"),
-    ("Валюта", "face_unit"),
-    ("Количество", "ask_volume"),
+    ("Рейтинг", "rating"),
+    ("Количество", "quantity"),
     ("Погашение", "maturity"),
-    ("Доходность к погашению", "ytm"),
-    ("Реал. дох.", "real_yield"),     # <--- НОВЫЙ СТОЛБЕЦ
+    ("Мес.", "months"),
+    ("Дох. к погашению", "ytm"),
+    ("Реал. дох.", "real_yield"),
     ("Купон %", "coupon_rate"),
     ("Частота", "freq"),
-    ("Рейтинг", "rating"),
+    ("Номинал", "face_value"),
+    ("Валюта", "face_unit"),
     ("Цена", "last"),
+    ("Изм. %", "change_pct"),
     ("Бид", "bid"),
     ("Об.бид", "bid_volume"),
     ("Аск", "ask"),
     ("Об.аск", "ask_volume"),
+    ("Обновлено", "updated"),
 ]
+KEYS = [k for _, k in COLUMNS]
 
-NUMERIC = {"ask_volume", "bid_volume", "ytm", "real_yield", "last", "bid", "ask",
-           "face_value", "coupon_rate"}
-MONO = NUMERIC | {"isin"}
-MUTED = {"isin"}
-EDITABLE = {"rating"}
-FLASH_MS = 700
+NUMERIC = {"quantity", "months", "ytm", "real_yield", "coupon_rate", "face_value", "last",
+           "change_pct", "bid", "bid_volume", "ask", "ask_volume"}
+MONO = NUMERIC | {"isin", "maturity", "updated"}
+MUTED = {"isin", "updated", "face_unit"}
+EDITABLE = {"rating", "quantity"}
+FLASH_KEYS = {"last", "ytm", "bid", "ask", "real_yield"}
+FLASH_SEC = 0.8
 
-FREQ_TEXT = {
-    1: "Раз в год", 2: "2 раза в год", 3: "3 раза в год",
-    4: "4 раза в год", 6: "6 раз в год", 12: "Ежемесячно",
+FREQ_TEXT = {1: "Раз в год", 2: "2 раза в год", 3: "3 раза в год", 4: "4 раза в год",
+             6: "6 раз в год", 12: "Ежемесячно"}
+
+TOOLTIPS = {
+    "ytm": "Эффективная доходность к погашению, % годовых. Считается по текущей цене;\n"
+           "если данных для расчёта нет — берётся оценка MOEX или Smart-Lab.\n"
+           "Значения выше 100% не показываются (погашение через дни или дефолтная бумага).",
+    "real_yield": "Текущая доходность: годовой купон / цена покупки (аск), %.",
+    "quantity": "Количество бумаг у вас. Двойной щелчок — изменить.",
+    "rating": "Рейтинг со Smart-Lab. Двойной щелчок — задать свой (пусто — вернуть исходный).",
+    "bid_volume": "Объём заявок на покупку по лучшей цене (MOEX)",
+    "ask_volume": "Объём заявок на продажу по лучшей цене (MOEX)",
+    "months": "Полных месяцев до погашения",
+    "last": "Цена последней сделки, % от номинала",
 }
 
 
@@ -64,9 +65,16 @@ def fmt(value, places: int = 2) -> str:
     if value is None:
         return "—"
     try:
-        return f"{float(value):,.{places}f}".replace(",", " ")
+        return f"{float(value):,.{places}f}".replace(",", " ")
     except (TypeError, ValueError):
         return str(value)
+
+
+def fmt_int(value) -> str:
+    try:
+        return f"{int(value):,}".replace(",", " ")
+    except (TypeError, ValueError):
+        return "—"
 
 
 def freq_text(freq) -> str:
@@ -75,130 +83,140 @@ def freq_text(freq) -> str:
     return FREQ_TEXT.get(freq, f"{freq} раз в год")
 
 
+def parse_quantity(text: str) -> int | None | bool:
+    """'1 200' → 1200; '' → None (очистить); мусор → False."""
+    cleaned = re.sub(r"[\s _,]", "", str(text))
+    if cleaned == "":
+        return None
+    if not cleaned.isdigit():
+        return False
+    value = int(cleaned)
+    return value if value < 10**9 else False
+
+
 class BondTableModel(QAbstractTableModel):
     SORT_ROLE = Qt.ItemDataRole.UserRole + 1
+    RAW_ROLE = Qt.ItemDataRole.UserRole + 2
 
-    def __init__(self) -> None:
+    def __init__(self, user_path=user_data.PATH) -> None:
         super().__init__()
         self._bonds: list[Bond] = []
-        self._index: dict[str, int] = {}
-        self._flash: dict[str, str] = {}
-        self._user = user_data.load()
+        self._row_of: dict[str, int] = {}
+        self._flash: dict[str, tuple[str, float]] = {}   # symbol → (up|down, до какого момента)
+        self._user_path = user_path
+        self._user = user_data.load(user_path)
         self._mono = QFont()
         self._mono.setFamilies(["JetBrains Mono", "Cascadia Mono", "Consolas", "Menlo", "monospace"])
+        self._bold = QFont()
+        self._bold.setBold(True)
 
-        self._all_bonds: list[Bond] = []
-        self._min_rating_rank: int | None = None
-        self._min_ytm: float | None = None
+        self._flash_timer = QTimer(self)
+        self._flash_timer.setInterval(250)
+        self._flash_timer.timeout.connect(self._expire_flash)
 
-    # --- загрузка / обновление ---
+    # ---------- загрузка / обновление ----------
     def set_bonds(self, bonds: list[Bond]) -> None:
         self.beginResetModel()
-        self._all_bonds = list(bonds)
-        for b in self._all_bonds:
+        self._bonds = list(bonds)
+        self._flash.clear()
+        for b in self._bonds:
             self._apply_user(b)
-        self._rebuild_visible()
+        self._row_of = {b.symbol: i for i, b in enumerate(self._bonds)}
         self.endResetModel()
 
-    def _rebuild_visible(self) -> None:
-        self._bonds = [b for b in self._all_bonds if self._passes_filters(b)]
-        self._index = {b.symbol: i for i, b in enumerate(self._bonds)}
-
-    def _passes_filters(self, bond: Bond) -> bool:
-        if self._min_rating_rank is not None:
-            rank = rating_rank(bond.rating)
-            if rank != 0 and rank < self._min_rating_rank:
-                return False
-        if self._min_ytm is not None:
-            ytm = bond.ytm
-            if ytm is not None and ytm < self._min_ytm:
-                return False
-        return True
-
-    def set_min_rating(self, rating: str | None) -> None:
-        self.beginResetModel()
-        self._min_rating_rank = RATING_ORDER.get(rating.upper(), 0) if rating else None
-        self._rebuild_visible()
-        self.endResetModel()
-
-    def set_min_ytm(self, value: float | None) -> None:
-        self.beginResetModel()
-        self._min_ytm = value
-        self._rebuild_visible()
-        self.endResetModel()
+    def bonds(self) -> list[Bond]:
+        return self._bonds
 
     def _apply_user(self, bond: Bond) -> None:
-        saved = self._user.get(bond.symbol, {})
-        if saved.get("rating"):
-            bond.rating = saved["rating"]
+        saved = self._user.get(bond.isin) or self._user.get(bond.symbol) or {}
+        bond.manual_rating = normalize_rating(saved.get("rating", ""))
+        qty = saved.get("quantity")
+        bond.quantity = qty if isinstance(qty, int) and not isinstance(qty, bool) and qty >= 0 else None
 
-    def update_quote(self, symbol: str, quote: dict) -> None:
-        bond = next((b for b in self._all_bonds if b.symbol == symbol), None)
-        if bond is None:
+    def update_quotes(self, batch: dict) -> None:
+        """Пакетное обновление котировок: одно уведомление на непрерывный блок строк."""
+        now = time.monotonic()
+        changed_rows: list[int] = []
+        for symbol, quote in batch.items():
+            row = self._row_of.get(symbol)
+            if row is None:
+                continue
+            bond = self._bonds[row]
+            old_last = bond.last
+            if not bond.apply_quote(quote):
+                continue
+            changed_rows.append(row)
+            if old_last is not None and bond.last is not None and bond.last != old_last:
+                self._flash[symbol] = ("up" if bond.last > old_last else "down", now + FLASH_SEC)
+        if not changed_rows:
             return
-        bond.apply_quote(quote)
-        if bond.prev_last is not None and bond.last is not None and bond.last != bond.prev_last:
-            direction = "up" if bond.last > bond.prev_last else "down"
-            self._flash[symbol] = direction
-            QTimer.singleShot(FLASH_MS, lambda s=symbol: self._clear_flash(s))
-        row = self._index.get(symbol)
-        if row is not None:
-            self._emit_row(row)
+        for lo, hi in self._ranges(changed_rows):
+            self.dataChanged.emit(self.index(lo, 0), self.index(hi, len(COLUMNS) - 1))
+        if self._flash and not self._flash_timer.isActive():
+            self._flash_timer.start()
 
-    def update_details(self, symbol: str, details: dict) -> None:
-        bond = next((b for b in self._all_bonds if b.symbol == symbol), None)
-        if bond is None:
-            return
-        bond.apply_details(details)
-        self._apply_user(bond)
-        row = self._index.get(symbol)
-        if row is not None:
-            self._emit_row(row)
+    @staticmethod
+    def _ranges(rows: list[int]) -> list[tuple[int, int]]:
+        rows = sorted(set(rows))
+        out: list[tuple[int, int]] = []
+        start = prev = rows[0]
+        for r in rows[1:]:
+            if r != prev + 1:
+                out.append((start, prev))
+                start = r
+            prev = r
+        out.append((start, prev))
+        return out
 
-    def _clear_flash(self, symbol: str) -> None:
-        if self._flash.pop(symbol, None) is not None:
-            row = self._index.get(symbol)
+    def _expire_flash(self) -> None:
+        now = time.monotonic()
+        expired = [s for s, (_, until) in self._flash.items() if until <= now]
+        rows = []
+        for s in expired:
+            del self._flash[s]
+            row = self._row_of.get(s)
             if row is not None:
-                self._emit_row(row)
+                rows.append(row)
+        for lo, hi in (self._ranges(rows) if rows else []):
+            self.dataChanged.emit(self.index(lo, 0), self.index(hi, len(COLUMNS) - 1),
+                                  [Qt.ItemDataRole.BackgroundRole])
+        if not self._flash:
+            self._flash_timer.stop()
 
-    def _emit_row(self, row: int) -> None:
-        self.dataChanged.emit(self.index(row, 0), self.index(row, len(COLUMNS) - 1))
-
-    # --- значения колонок ---
+    # ---------- значения колонок ----------
     @staticmethod
     def _raw(bond: Bond, key: str):
-        if key == "ytm":
-            return bond.ytm
-        if key == "real_yield":
-            return bond.real_yield  # <--- Подтягиваем новое значение
+        if key == "rating":
+            return bond.shown_rating
+        if key == "months":
+            return bond.months_to_maturity
         if key == "freq":
             return bond.coupon_freq
+        if key == "coupon_rate":
+            return bond.effective_coupon_rate
         return getattr(bond, key, None)
 
     def raw_value(self, row: int, col: int):
-        if row < 0 or row >= len(self._bonds):
-            return None
-        bond = self._bonds[row]
-        key = COLUMNS[col][1]
-        return self._raw(bond, key)
+        if 0 <= row < len(self._bonds) and 0 <= col < len(COLUMNS):
+            return self._raw(self._bonds[row], KEYS[col])
+        return None
 
     @staticmethod
     def _display(key: str, raw) -> str:
         if raw is None or raw == "":
             return "—"
-        if key in ("ytm", "real_yield"):  # <--- Выводим как проценты
+        if key in ("ytm", "real_yield", "coupon_rate"):
             return f"{raw:.2f}%"
-        if key == "coupon_rate":
-            return f"{raw:.2f}%"
-        if key in ("ask_volume", "bid_volume"):
-            try:
-                return f"{int(raw):,}".replace(",", " ")
-            except (TypeError, ValueError):
-                return str(raw)
+        if key == "change_pct":
+            return f"{raw:+.2f}%"
+        if key in ("bid_volume", "ask_volume", "quantity", "months"):
+            return fmt_int(raw)
         if key == "maturity":
             return raw.strftime("%d.%m.%Y") if isinstance(raw, date) else str(raw)
         if key == "freq":
             return freq_text(raw)
+        if key == "face_value":
+            return fmt(raw, 0 if float(raw).is_integer() else 2)
         if key in NUMERIC:
             return fmt(raw)
         return str(raw)
@@ -207,6 +225,8 @@ class BondTableModel(QAbstractTableModel):
     def _sort_value(key: str, raw):
         if raw is None or raw == "":
             return float("-inf")
+        if key == "rating":
+            return float(rating_rank(raw))
         if isinstance(raw, float) and math.isnan(raw):
             return float("-inf")
         if key == "maturity":
@@ -218,7 +238,7 @@ class BondTableModel(QAbstractTableModel):
                 return float("-inf")
         return str(raw).lower()
 
-    # --- API модели ---
+    # ---------- API модели ----------
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self._bonds)
 
@@ -227,25 +247,27 @@ class BondTableModel(QAbstractTableModel):
 
     def flags(self, index: QModelIndex):
         base = super().flags(index)
-        if index.isValid() and COLUMNS[index.column()][1] in EDITABLE:
+        if index.isValid() and KEYS[index.column()] in EDITABLE:
             return base | Qt.ItemFlag.ItemIsEditable
         return base
 
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
-        if orientation == Qt.Orientation.Horizontal:
-            if role == Qt.ItemDataRole.DisplayRole:
-                return COLUMNS[section][0]
-            if role == Qt.ItemDataRole.TextAlignmentRole:
-                key = COLUMNS[section][1]
-                align = Qt.AlignmentFlag.AlignRight if key in NUMERIC else Qt.AlignmentFlag.AlignLeft
-                return int(align | Qt.AlignmentFlag.AlignVCenter)
+        if orientation != Qt.Orientation.Horizontal or not 0 <= section < len(COLUMNS):
+            return None
+        if role == Qt.ItemDataRole.DisplayRole:
+            return COLUMNS[section][0]
+        if role == Qt.ItemDataRole.ToolTipRole:
+            return TOOLTIPS.get(KEYS[section])
+        if role == Qt.ItemDataRole.TextAlignmentRole:
+            align = Qt.AlignmentFlag.AlignRight if KEYS[section] in NUMERIC else Qt.AlignmentFlag.AlignLeft
+            return int(align | Qt.AlignmentFlag.AlignVCenter)
         return None
 
     def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
-        if not index.isValid():
+        if not index.isValid() or not (0 <= index.row() < len(self._bonds)):
             return None
         bond = self._bonds[index.row()]
-        key = COLUMNS[index.column()][1]
+        key = KEYS[index.column()]
         raw = self._raw(bond, key)
 
         if role == Qt.ItemDataRole.DisplayRole:
@@ -254,14 +276,16 @@ class BondTableModel(QAbstractTableModel):
             return "" if raw is None else str(raw)
         if role == self.SORT_ROLE:
             return self._sort_value(key, raw)
+        if role == self.RAW_ROLE:
+            return raw
         if role == Qt.ItemDataRole.TextAlignmentRole:
             align = Qt.AlignmentFlag.AlignRight if key in NUMERIC else Qt.AlignmentFlag.AlignLeft
             return int(align | Qt.AlignmentFlag.AlignVCenter)
         if role == Qt.ItemDataRole.FontRole:
             if key in MONO:
                 return self._mono
-            if key == "name":
-                f = QFont(); f.setBold(True); return f
+            if key in ("name", "rating"):
+                return self._bold
             return None
         if role == Qt.ItemDataRole.ForegroundRole:
             if raw is None or raw == "":
@@ -269,48 +293,119 @@ class BondTableModel(QAbstractTableModel):
             if key == "ytm":
                 return QBrush(QColor(theme.ACCENT))
             if key == "real_yield":
-                return QBrush(QColor("#fbbf24"))  # Желтоватый цвет для новой колонки
+                return QBrush(QColor(theme.WARN))
+            if key == "change_pct":
+                return QBrush(QColor(theme.UP if raw > 0 else theme.DOWN if raw < 0 else theme.TEXT_DIM))
             if key == "bid":
                 return QBrush(QColor(theme.UP))
             if key == "ask":
                 return QBrush(QColor(theme.DOWN))
+            if key == "rating" and bond.manual_rating:
+                return QBrush(QColor(theme.WARN))
             if key in MUTED:
                 return QBrush(QColor(theme.MUTED))
             return None
         if role == Qt.ItemDataRole.BackgroundRole:
             flash = self._flash.get(bond.symbol)
-            if flash and key in ("last", "ytm", "bid", "ask"):
-                return QBrush(QColor(theme.UP_FLASH if flash == "up" else theme.DOWN_FLASH))
+            if flash and key in FLASH_KEYS:
+                return QBrush(QColor(theme.UP_FLASH if flash[0] == "up" else theme.DOWN_FLASH))
             return None
         if role == Qt.ItemDataRole.ToolTipRole:
             if key == "name":
-                return bond.symbol
-            if key in EDITABLE:
-                return "Двойной щелчок — изменить"
-            if key == "ytm":
-                return "YTM со Smart-Lab или расчёт по цене"
-            if key == "real_yield":
-                return "Реальная доходность: (Номинал * Купон) / АСК"
-            if key == "ask_volume":
-                return "Объём на лучшей цене продажи (из стакана)"
-            if key == "bid_volume":
-                return "Объём на лучшей цене покупки (из стакана)"
+                return f"{bond.symbol}\nДоска: {bond.board or '—'}"
+            if key == "ytm" and bond.ytm_source:
+                extra = f"\nSmart-Lab: {bond.ytm_smartlab:.2f}%" if bond.ytm_smartlab is not None else ""
+                return f"Источник: {bond.ytm_source}{extra}"
+            if key == "rating" and bond.manual_rating:
+                return f"Ваш рейтинг (Smart-Lab: {bond.rating or '—'}). Пусто — вернуть исходный."
+            return TOOLTIPS.get(key)
         return None
 
     def setData(self, index: QModelIndex, value, role: int = Qt.ItemDataRole.EditRole) -> bool:
         if role != Qt.ItemDataRole.EditRole or not index.isValid():
             return False
         bond = self._bonds[index.row()]
-        key = COLUMNS[index.column()][1]
-        text = str(value).strip()
+        key = KEYS[index.column()]
+        saved = self._user.setdefault(bond.isin or bond.symbol, {})
 
         if key == "rating":
-            bond.rating = text
+            text = normalize_rating(value)
+            bond.manual_rating = text
+            if text:
+                saved["rating"] = text
+            else:
+                saved.pop("rating", None)
+        elif key == "quantity":
+            qty = parse_quantity(value)
+            if qty is False:
+                return False
+            bond.quantity = qty
+            if qty is None:
+                saved.pop("quantity", None)
+            else:
+                saved["quantity"] = qty
         else:
             return False
 
-        saved = self._user.setdefault(bond.symbol, {})
-        saved["rating"] = bond.rating
-        user_data.save(self._user)
+        if not saved:
+            self._user.pop(bond.isin or bond.symbol, None)
+        user_data.save(self._user, self._user_path)
         self.dataChanged.emit(index, index)
+        return True
+
+
+class BondFilterProxy(QSortFilterProxyModel):
+    """Поиск + фильтры по рейтингу и доходности. Сортировка идёт по SORT_ROLE."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setSortRole(BondTableModel.SORT_ROLE)
+        self.setDynamicSortFilter(True)
+        self._text = ""
+        self._min_rank: int | None = None
+        self._min_ytm: float | None = None
+        self._show_unrated = True
+
+    def _apply(self, **changes) -> None:
+        """Меняет параметры фильтра и пересчитывает видимые строки."""
+        begin = getattr(self, "beginFilterChange", None)      # Qt ≥ 6.9
+        if begin is not None:
+            begin()
+        for name, value in changes.items():
+            setattr(self, name, value)
+        if begin is not None:
+            self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
+        else:
+            self.invalidateFilter()
+
+    # --- настройка фильтров ---
+    def set_text(self, text: str) -> None:
+        self._apply(_text=text.strip().lower())
+
+    def set_min_rating(self, rating: str | None) -> None:
+        self._apply(_min_rank=rating_rank(rating) if rating else None)
+
+    def set_min_ytm(self, value: float | None) -> None:
+        self._apply(_min_ytm=value if value and value > 0 else None)
+
+    def set_show_unrated(self, show: bool) -> None:
+        self._apply(_show_unrated=show)
+
+    # --- логика ---
+    def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
+        model: BondTableModel = self.sourceModel()
+        bond = model.bonds()[source_row]
+        return self.accepts(bond)
+
+    def accepts(self, bond: Bond) -> bool:
+        if self._text and self._text not in f"{bond.name} {bond.isin} {bond.symbol}".lower():
+            return False
+        rank = rating_rank(bond.shown_rating)
+        if rank == 0:
+            if not self._show_unrated and self._min_rank is not None:
+                return False
+        elif self._min_rank is not None and rank < self._min_rank:
+            return False
+        if self._min_ytm is not None and (bond.ytm is None or bond.ytm < self._min_ytm):
+            return False
         return True

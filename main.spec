@@ -5,7 +5,7 @@ a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[('bondboard/certs/*.pem', 'bondboard/certs')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

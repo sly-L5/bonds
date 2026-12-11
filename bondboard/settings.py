@@ -1,8 +1,8 @@
-"""Хранение секретного токена Finam на компьютере пользователя.
+"""Локальные настройки приложения в ~/.bondboard/settings.json.
 
-Приоритет: переменная окружения FINAM_SECRET, затем файл ~/.bondboard/settings.json.
-Файл создаётся с правами только для владельца (на Windows права наследуются
-от папки пользователя). Токен никуда не отправляется, кроме api.finam.ru.
+- токен Finam (необязательный): переменная окружения FINAM_SECRET важнее файла;
+- настройки интерфейса (фильтры, размер окна).
+Токен никуда не отправляется, кроме api.finam.ru.
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from pathlib import Path
 PATH = Path.home() / ".bondboard" / "settings.json"
 
 
-def _read(path: Path) -> dict:
+def read(path: Path = PATH) -> dict:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
@@ -21,25 +21,7 @@ def _read(path: Path) -> dict:
         return {}
 
 
-def clean_secret(raw: str) -> str:
-    """Убирает типичный мусор при копировании: пробелы, переносы, кавычки, «Bearer »."""
-    s = "".join(str(raw).split())            # любые пробелы и переводы строк внутри
-    s = s.strip("\"'`«»“”")
-    if s.lower().startswith("bearer"):
-        s = s[6:]
-    return s
-
-
-def load_secret(path: Path = PATH) -> str:
-    env = clean_secret(os.environ.get("FINAM_SECRET", ""))
-    if env:
-        return env
-    return clean_secret(_read(path).get("finam_secret", ""))
-
-
-def save_secret(secret: str, path: Path = PATH) -> bool:
-    data = _read(path)
-    data["finam_secret"] = clean_secret(secret)
+def write(data: dict, path: Path = PATH) -> bool:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
@@ -54,10 +36,40 @@ def save_secret(secret: str, path: Path = PATH) -> bool:
         return False
 
 
-def clear_secret(path: Path = PATH) -> None:
-    data = _read(path)
+def clean_secret(raw: str) -> str:
+    """Убирает типичный мусор при копировании: пробелы, переносы, кавычки, «Bearer »."""
+    s = "".join(str(raw).split())
+    s = s.strip("\"'`«»“”")
+    if s.lower().startswith("bearer"):
+        s = s[6:]
+    return s
+
+
+def load_secret(path: Path = PATH) -> str:
+    env = clean_secret(os.environ.get("FINAM_SECRET", ""))
+    if env:
+        return env
+    return clean_secret(str(read(path).get("finam_secret", "")))
+
+
+def save_secret(secret: str, path: Path = PATH) -> bool:
+    data = read(path)
+    data["finam_secret"] = clean_secret(secret)
+    return write(data, path)
+
+
+def clear_secret(path: Path = PATH) -> bool:
+    data = read(path)
     data.pop("finam_secret", None)
-    try:
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    except OSError:
-        pass
+    return write(data, path)
+
+
+def load_ui(path: Path = PATH) -> dict:
+    ui = read(path).get("ui", {})
+    return ui if isinstance(ui, dict) else {}
+
+
+def save_ui(ui: dict, path: Path = PATH) -> bool:
+    data = read(path)
+    data["ui"] = ui
+    return write(data, path)
