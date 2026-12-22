@@ -4,7 +4,11 @@
 ценами, расчётом доходности, рейтингами, поиском и фильтрами. Работает **без токена** —
 токен Finam необязателен.
 
-## Запуск
+## Скачать для Windows
+
+[Скачать BondBoard.exe](https://github.com/sly-L5/bonds/releases/latest/download/BondBoard.exe). Откройте скачанный файл для запуска с реальными данными. Устанавливать Python не требуется.
+
+## Запуск из исходников
 
 ```bash
 pip install -r requirements.txt
