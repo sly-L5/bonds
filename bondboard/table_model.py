@@ -21,13 +21,13 @@ COLUMNS = [
     ("Рейтинг", "rating"),
     ("Погашение", "maturity"),
     ("Мес.", "months"),
+    ("Цена, %", "price"),
     ("Дох. к погашению", "ytm"),
     ("Реал. дох.", "real_yield"),
     ("Купон %", "coupon_rate"),
     ("Частота", "freq"),
     ("Номинал", "face_value"),
     ("Валюта", "face_unit"),
-    ("Цена", "last"),
     ("Изм. %", "change_pct"),
     ("Бид", "bid"),
     ("Об.бид", "bid_volume"),
@@ -37,12 +37,12 @@ COLUMNS = [
 ]
 KEYS = [k for _, k in COLUMNS]
 
-NUMERIC = {"months", "ytm", "real_yield", "coupon_rate", "face_value", "last",
+NUMERIC = {"months", "ytm", "real_yield", "coupon_rate", "face_value", "price",
            "change_pct", "bid", "bid_volume", "ask", "ask_volume"}
 MONO = NUMERIC | {"isin", "maturity", "updated"}
 MUTED = {"isin", "updated", "face_unit"}
 EDITABLE = {"rating"}
-FLASH_KEYS = {"last", "ytm", "bid", "ask", "real_yield"}
+FLASH_KEYS = {"price", "ytm", "bid", "ask", "real_yield"}
 FLASH_SEC = 0.8
 
 FREQ_TEXT = {1: "Раз в год", 2: "2 раза в год", 3: "3 раза в год", 4: "4 раза в год",
@@ -59,7 +59,8 @@ TOOLTIPS = {
     "bid_volume": "Объём заявок на покупку по лучшей цене (MOEX). Вне торгов пусто.",
     "ask_volume": "Объём заявок на продажу по лучшей цене (MOEX). Вне торгов пусто.",
     "months": "Полных месяцев до погашения",
-    "last": "Цена последней сделки, % от номинала",
+    "price": "Цена в процентах от номинала. Выше 100% — дороже номинала.\n"
+             "≈ — ориентир по заявкам или предыдущей цене. Наведите на цену для подробностей.",
 }
 
 
@@ -132,12 +133,13 @@ class BondTableModel(QAbstractTableModel):
             if row is None:
                 continue
             bond = self._bonds[row]
-            old_last = bond.last
+            old_price = bond.price
             if not bond.apply_quote(quote):
                 continue
             changed_rows.append(row)
-            if old_last is not None and bond.last is not None and bond.last != old_last:
-                self._flash[symbol] = ("up" if bond.last > old_last else "down", now + FLASH_SEC)
+            price = bond.price
+            if old_price is not None and price is not None and price != old_price:
+                self._flash[symbol] = ("up" if price > old_price else "down", now + FLASH_SEC)
         if not changed_rows:
             return
         for lo, hi in self._ranges(changed_rows):
@@ -261,6 +263,8 @@ class BondTableModel(QAbstractTableModel):
         raw = self._raw(bond, key)
 
         if role == Qt.ItemDataRole.DisplayRole:
+            if key == "price" and raw is not None and not bond.last:
+                return "≈" + fmt(raw)
             return self._display(key, raw)
         if role == Qt.ItemDataRole.EditRole:
             return "" if raw is None else str(raw)
@@ -282,6 +286,8 @@ class BondTableModel(QAbstractTableModel):
                 return QBrush(QColor(theme.MUTED))
             if key == "ytm":
                 return QBrush(QColor(theme.ACCENT))
+            if key == "price" and raw > 100:
+                return QBrush(QColor(theme.WARN))
             if key == "real_yield":
                 return QBrush(QColor(theme.WARN))
             if key == "change_pct":
@@ -301,6 +307,19 @@ class BondTableModel(QAbstractTableModel):
                 return QBrush(QColor(theme.UP_FLASH if flash[0] == "up" else theme.DOWN_FLASH))
             return None
         if role == Qt.ItemDataRole.ToolTipRole:
+            if key == "price" and raw is not None:
+                if bond.last:
+                    source = "Последняя цена"
+                elif bond.bid and bond.ask:
+                    source = "Середина между бидом и аском"
+                elif bond.ask or bond.bid:
+                    source = "Аск" if bond.ask else "Бид"
+                else:
+                    source = "Цена предыдущего торгового дня"
+                tip = f"{source}: {fmt(raw)}% от номинала"
+                if bond.face_value and bond.face_unit:
+                    tip += f"\nЗа одну бумагу без НКД: {fmt(raw * bond.face_value / 100)} {bond.face_unit}"
+                return tip
             if key == "name":
                 return f"{bond.symbol}\nДоска: {bond.board or '—'}"
             if key == "ytm" and bond.ytm_source:
@@ -347,18 +366,19 @@ class BondFilterProxy(QSortFilterProxyModel):
         self._text = ""
         self._min_rank: int | None = None
         self._min_ytm: float | None = None
-        self._show_unrated = True
+        self._currency = ""
+        self._frequencies: tuple[int, ...] = ()
         self._min_months: int | None = None
         self._max_months: int | None = None
 
     def _apply(self, **changes) -> None:
         """Меняет параметры фильтра и пересчитывает видимые строки."""
         begin = getattr(self, "beginFilterChange", None)      # Qt ≥ 6.9
-        if begin is not None:
+        if begin is not None and hasattr(self, "endFilterChange"):
             begin()
         for name, value in changes.items():
             setattr(self, name, value)
-        if begin is not None:
+        if begin is not None and hasattr(self, "endFilterChange"):
             self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
         else:
             self.invalidateFilter()
@@ -373,8 +393,8 @@ class BondFilterProxy(QSortFilterProxyModel):
     def set_min_ytm(self, value: float | None) -> None:
         self._apply(_min_ytm=value if value and value > 0 else None)
 
-    def set_show_unrated(self, show: bool) -> None:
-        self._apply(_show_unrated=show)
+    def set_terms(self, currency: str, frequencies: tuple[int, ...]) -> None:
+        self._apply(_currency=currency, _frequencies=frequencies)
 
     def set_months_range(self, low: int | None, high: int | None) -> None:
         """Месяцев до погашения: от low до high включительно. 0/None — без границы."""
@@ -389,11 +409,11 @@ class BondFilterProxy(QSortFilterProxyModel):
     def accepts(self, bond: Bond) -> bool:
         if self._text and self._text not in f"{bond.name} {bond.isin} {bond.symbol}".lower():
             return False
-        rank = rating_rank(bond.shown_rating)
-        if rank == 0:
-            if not self._show_unrated and self._min_rank is not None:
-                return False
-        elif self._min_rank is not None and rank < self._min_rank:
+        if self._min_rank is not None and rating_rank(bond.shown_rating) < self._min_rank:
+            return False
+        if self._currency and bond.face_unit != self._currency:
+            return False
+        if self._frequencies and bond.coupon_freq not in self._frequencies:
             return False
         if self._min_ytm is not None and (bond.ytm is None or bond.ytm < self._min_ytm):
             return False

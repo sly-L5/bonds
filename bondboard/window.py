@@ -6,7 +6,7 @@ from datetime import date
 from PySide6.QtCore import QByteArray, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QHBoxLayout, QHeaderView,
+    QAbstractItemView, QComboBox, QDoubleSpinBox, QHBoxLayout, QHeaderView,
     QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton,
     QSpinBox, QTableView, QVBoxLayout, QWidget,
 )
@@ -19,15 +19,15 @@ from .table_model import COLUMNS, KEYS, BondFilterProxy, BondTableModel
 
 log = log_module.get("ui")
 
-DEFAULT_RATING = "B"
 DEFAULT_YTM = 15.0
 MAX_MONTHS = 1200
 ALL_RATINGS = "(все)"
+PAYOUTS = {"all": (), "monthly": (12,), "quarterly": (4,), "both": (12, 4)}
 
 COLUMN_WIDTHS = {
     "name": 210, "isin": 125, "rating": 80, "maturity": 105, "months": 60,
     "ytm": 165, "real_yield": 95, "coupon_rate": 90, "freq": 120, "face_value": 85,
-    "face_unit": 70, "last": 90, "change_pct": 80, "bid": 90, "bid_volume": 80,
+    "face_unit": 80, "price": 105, "change_pct": 80, "bid": 90, "bid_volume": 80,
     "ask": 90, "ask_volume": 80, "updated": 90,
 }
 
@@ -54,7 +54,7 @@ class MainWindow(QMainWindow):
         head = QHBoxLayout()
         head.setSpacing(10)
         filters = QHBoxLayout()
-        filters.setSpacing(10)
+        filters.setSpacing(7)
         titles = QVBoxLayout()
         titles.setSpacing(0)
         titles.addWidget(QLabel("Облигации", objectName="title"))
@@ -74,9 +74,22 @@ class MainWindow(QMainWindow):
         self.rating_filter.setFixedWidth(95)
         filters.addWidget(self.rating_filter)
 
-        self.unrated_box = QCheckBox("без рейтинга")
-        self.unrated_box.setToolTip("Показывать бумаги, у которых рейтинг неизвестен")
-        filters.addWidget(self.unrated_box)
+        self.rating_filter.setToolTip("При выборе порога бумаги без рейтинга скрываются")
+        filters.addWidget(QLabel("Валюта"))
+        self.currency_filter = QComboBox()
+        self.currency_filter.addItem("Все", "")
+        self.currency_filter.addItem("RUB", "RUB")
+        self.currency_filter.setToolTip("Валюта номинала облигации")
+        filters.addWidget(self.currency_filter)
+
+        filters.addWidget(QLabel("Выплаты"))
+        self.payout_filter = QComboBox()
+        self.payout_filter.addItem("Все", "all")
+        self.payout_filter.addItem("Ежемесячно", "monthly")
+        self.payout_filter.addItem("Ежеквартально", "quarterly")
+        self.payout_filter.addItem("Месяц или квартал", "both")
+        self.payout_filter.setToolTip("Частота выплаты купона по числу выплат в год")
+        filters.addWidget(self.payout_filter)
 
         filters.addWidget(QLabel("YTM ≥"))
         self.ytm_filter = QDoubleSpinBox()
@@ -88,7 +101,7 @@ class MainWindow(QMainWindow):
         self.ytm_filter.setToolTip("0 — не фильтровать по доходности")
         filters.addWidget(self.ytm_filter)
 
-        filters.addWidget(QLabel("Мес. до погашения от"))
+        filters.addWidget(QLabel("Срок, мес. от"))
         self.months_min = QSpinBox()
         self.months_min.setRange(0, MAX_MONTHS)
         self.months_min.setFixedWidth(80)
@@ -175,7 +188,8 @@ class MainWindow(QMainWindow):
         self._restore_ui(ui)
         self.search.textChanged.connect(self.proxy.set_text)
         self.rating_filter.currentTextChanged.connect(self._on_rating_changed)
-        self.unrated_box.toggled.connect(self.proxy.set_show_unrated)
+        self.currency_filter.currentIndexChanged.connect(self._on_terms_changed)
+        self.payout_filter.currentIndexChanged.connect(self._on_terms_changed)
         self.ytm_filter.valueChanged.connect(self.proxy.set_min_ytm)
         self.months_min.valueChanged.connect(self._on_months_changed)
         self.months_max.valueChanged.connect(self._on_months_changed)
@@ -185,22 +199,23 @@ class MainWindow(QMainWindow):
 
     # ═══════════ СОХРАНЕНИЕ ИНТЕРФЕЙСА ═══════════
     def _restore_ui(self, ui: dict) -> None:
-        rating = ui.get("min_rating", DEFAULT_RATING)
+        rating = ui.get("min_rating", ALL_RATINGS)
         if rating not in [ALL_RATINGS, *RATING_CHOICES]:
-            rating = DEFAULT_RATING
+            rating = ALL_RATINGS
         self.rating_filter.setCurrentText(rating)
         try:
             ytm = float(ui.get("min_ytm", DEFAULT_YTM))
         except (TypeError, ValueError):
             ytm = DEFAULT_YTM
         self.ytm_filter.setValue(min(max(ytm, 0.0), 500.0))
-        self.unrated_box.setChecked(bool(ui.get("show_unrated", True)))
+        for box, key in ((self.currency_filter, "currency"), (self.payout_filter, "payout")):
+            box.setCurrentIndex(max(0, box.findData(ui.get(key, ""))))
         self.months_min.setValue(self._int_in_range(ui.get("min_months"), 0, MAX_MONTHS))
         self.months_max.setValue(self._int_in_range(ui.get("max_months"), 0, MAX_MONTHS))
 
         self.proxy.set_min_rating(None if rating == ALL_RATINGS else rating)
         self.proxy.set_min_ytm(self.ytm_filter.value())
-        self.proxy.set_show_unrated(self.unrated_box.isChecked())
+        self._on_terms_changed()
         self._on_months_changed()
 
         geometry = ui.get("geometry")
@@ -211,7 +226,8 @@ class MainWindow(QMainWindow):
         settings.save_ui({
             "min_rating": self.rating_filter.currentText(),
             "min_ytm": self.ytm_filter.value(),
-            "show_unrated": self.unrated_box.isChecked(),
+            "currency": self.currency_filter.currentData(),
+            "payout": self.payout_filter.currentData(),
             "min_months": self.months_min.value(),
             "max_months": self.months_max.value(),
             "geometry": bytes(self.saveGeometry().toBase64()).decode("ascii"),
@@ -293,6 +309,9 @@ class MainWindow(QMainWindow):
 
     def _on_rating_changed(self, text: str) -> None:
         self.proxy.set_min_rating(None if text == ALL_RATINGS else text)
+
+    def _on_terms_changed(self) -> None:
+        self.proxy.set_terms(self.currency_filter.currentData(), PAYOUTS[self.payout_filter.currentData()])
 
     def _update_count(self) -> None:
         total, shown = self.model.rowCount(), self.proxy.rowCount()

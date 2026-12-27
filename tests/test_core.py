@@ -260,11 +260,57 @@ class TableModelTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_rating_filter(self):
+        from bondboard.table_model import KEYS
         self.proxy.set_min_rating("BBB")
+        self.proxy.sort(KEYS.index("real_yield"))
         names = {self.proxy.index(r, 0).data() for r in range(self.proxy.rowCount())}
-        self.assertEqual(names, {"A@MISX", "C@MISX", "D@MISX"})      # B отсеян, без рейтинга показан
-        self.proxy.set_show_unrated(False)
-        self.assertEqual(self.proxy.rowCount(), 2)
+        self.assertEqual(names, {"A@MISX", "D@MISX"})
+        self.proxy.set_min_rating(None)
+        self.assertEqual(self.proxy.rowCount(), 4)
+
+    def test_filters_in_window(self):
+        from unittest.mock import patch
+        from bondboard.window import MainWindow, settings
+        bonds = [Bond(symbol=str(i), face_unit=unit, coupon_freq=freq, rating=rating)
+                 for i, (unit, freq, rating) in enumerate([
+                     ("RUB", 12, "AAA"), ("RUB", 4, "A"), ("USD", 4, "A"),
+                     ("RUB", 2, "A"), ("RUB", 12, ""), ("RUB", None, "A"), ("", 12, "A")])]
+        ui = {"min_rating": "A", "show_unrated": True, "min_ytm": 0}
+        with patch.object(MainWindow, "start_feed"), patch.object(settings, "load_secret", return_value=""), \
+                patch.object(settings, "load_ui", return_value=ui), patch.object(settings, "save_ui") as save:
+            window = MainWindow(demo=True)
+            window.model.set_bonds(bonds)
+            self.assertEqual(window.proxy.rowCount(), 6)
+            window.currency_filter.setCurrentIndex(window.currency_filter.findData("RUB"))
+            for mode, count in [("all", 4), ("monthly", 1), ("quarterly", 1), ("both", 2)]:
+                window.payout_filter.setCurrentIndex(window.payout_filter.findData(mode))
+                self.assertEqual(window.proxy.rowCount(), count)
+            window._save_ui()
+            saved = save.call_args.args[0]
+            window.close()
+            ui.update(saved)
+            restored = MainWindow(demo=True)
+            restored.model.set_bonds(bonds)
+            self.assertEqual(restored.proxy.rowCount(), 2)
+            restored.close()
+
+    def test_indicative_price(self):
+        from PySide6.QtCore import Qt
+        from bondboard.table_model import KEYS
+        self.model.set_bonds([Bond(symbol="X", face_unit="RUB", face_value=500, bid=101, ask=103),
+                              Bond(symbol="Y", prev_price=88), Bond(symbol="Z")])
+        col = KEYS.index("price")
+        self.assertLess(col, KEYS.index("ytm"))
+        cell = self.model.index(0, col)
+        self.assertEqual(cell.data(), "≈102.00")
+        self.assertIn("510.00 RUB", cell.data(Qt.ItemDataRole.ToolTipRole))
+        self.assertEqual(self.model.index(1, col).data(), "≈88.00")
+        self.assertEqual(self.model.index(2, col).data(), "—")
+        self.proxy.sort(col, Qt.SortOrder.DescendingOrder)
+        self.assertEqual(self.proxy.index(0, col).data(), "≈102.00")
+        self.model.update_quotes({"X": {"last": 85.0}})
+        self.assertEqual(cell.data(), "85.00")
+        self.assertEqual(self.proxy.index(0, col).data(), "≈88.00")
 
     def test_ytm_filter_and_search(self):
         self.proxy.set_min_ytm(12.0)
