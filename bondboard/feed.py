@@ -76,7 +76,7 @@ def build_bonds(
 
         quote = market.get(secid, {})
         coupon_rate = sec.get("coupon_rate")
-        if not coupon_rate and sl.get("coupon_rate") is not None:
+        if coupon_rate is None and sl.get("coupon_rate"):
             coupon_rate = sl["coupon_rate"]
 
         bond = Bond(
@@ -87,11 +87,12 @@ def build_bonds(
             coupon_freq=sec.get("coupon_freq") or sl.get("freq"),
             next_coupon=sec.get("next_coupon") or _iso_to_date(sl.get("next_coupon")),
             prev_price=sec.get("prev_price"),
-            rating=sl.get("rating", ""), ytm_smartlab=sl.get("yield"),
+            rating=sl.get("rating", ""),
+            coupon_source="Ставка MOEX" if sec.get("coupon_rate") is not None else "Ставка Smart-Lab",
             bid=quote.get("bid"), ask=quote.get("ask"), last=quote.get("last"),
             bid_volume=quote.get("bid_volume"), ask_volume=quote.get("ask_volume"),
             change_pct=quote.get("change_pct"), ytm_moex=quote.get("moex_yield"),
-            updated=quote.get("updated", ""),
+            updated=quote.get("updated", ""), trade_time=quote.get("trade_time", ""),
         )
         if bond.price is None:                 # нет ни цены, ни котировок — показывать нечего
             skipped["нет цены"] += 1
@@ -108,7 +109,7 @@ def book_note(quotes: dict[str, dict]) -> tuple[int, str]:
     """Сколько бумаг с заявками (бид/аск) и пояснение для статуса. Вне торгов MOEX их не публикует."""
     with_book = sum(1 for q in quotes.values() if q.get("bid") or q.get("ask"))
     if quotes and with_book == 0:
-        return 0, " · торги закрыты: бид/аск не публикуются, цены — последние сделки"
+        return 0, " · нет заявок в данных MOEX · доходность скрыта"
     return with_book, ""
 
 
@@ -225,6 +226,10 @@ class FeedWorker(QThread):
 
         # 4) Обновление котировок
         secid_to_symbol = {b.symbol.split("@")[0]: b.symbol for b in bonds}
+        empty_quote = dict(ask=None, bid=None, last=None, ask_volume=None, bid_volume=None,
+                           moex_yield=None, trade_time="", change_pct=None, updated="")
+        clear_book = {symbol: {"ask": None, "bid": None, "ask_volume": None, "bid_volume": None}
+                      for symbol in secid_to_symbol.values()}
         failures = 0
         while not self._stop.wait(REFRESH_SEC if not failures else min(RETRY_MIN_SEC * failures, RETRY_MAX_SEC)):
             try:
@@ -232,14 +237,17 @@ class FeedWorker(QThread):
             except (requests.RequestException, ResponseError) as exc:
                 failures += 1
                 text = describe_error(exc) if isinstance(exc, requests.RequestException) else str(exc)
+                self.quotes.emit(clear_book)
                 self.status.emit("error", f"MOEX: {text}. Показаны последние цены, повторяю…")
                 continue
             failures = 0
             checked = guard.check(fresh)
             if checked is None:
+                self.quotes.emit(clear_book)
                 self.status.emit("warn", "MOEX вернул неполные данные — оставляю прежние цены")
                 continue
-            batch = {secid_to_symbol[s]: q for s, q in checked.items() if s in secid_to_symbol}
+            batch = {symbol: checked.get(secid, empty_quote)
+                     for secid, symbol in secid_to_symbol.items()}
             if batch:
                 self.quotes.emit(batch)
             with_book, closed_note = book_note(checked)

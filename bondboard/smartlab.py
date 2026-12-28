@@ -130,10 +130,10 @@ def parse_page(html: str, mapping: dict[str, int] | None = None) -> tuple[dict[s
     return result, mapping
 
 
-def fetch_smartlab_data(progress: Callable[[int, int], None] | None = None,
+def _fetch_section(query: str, progress: Callable[[int, int], None] | None = None,
                         should_stop: Callable[[], bool] | None = None) -> dict[str, dict]:
     """Загружает все страницы. Бросает SmartLabError, если не получилось ничего."""
-    session = make_session(moex_trust=False)
+    session = make_session(moex_trust=False, retries=0)
     result: dict[str, dict] = {}
     mapping: dict[str, int] | None = None
     last_error: str | None = None
@@ -143,7 +143,7 @@ def fetch_smartlab_data(progress: Callable[[int, int], None] | None = None,
             break
         url = BASE_URL if page == 1 else f"{BASE_URL}page{page}/"
         try:
-            html = get_checked(session, url, what=f"Smart-Lab стр.{page}", kind="html", timeout=30)
+            html = get_checked(session, url + query, what=f"Smart-Lab стр.{page}", kind="html", timeout=8)
             data, mapping = parse_page(html, mapping)
             log.debug("Smart-Lab стр.%d: разобрано %d бумаг", page, len(data))
         except (requests.RequestException, ResponseError, SmartLabError) as exc:
@@ -163,6 +163,24 @@ def fetch_smartlab_data(progress: Callable[[int, int], None] | None = None,
     if last_error:
         log.warning("Smart-Lab: загрузка прервана (%s), получено %d бумаг", last_error, len(result))
     result, _ = clean_smartlab(result)
+    return result
+
+
+def fetch_smartlab_data(progress=None, should_stop=None) -> dict[str, dict]:
+    result = _fetch_section("", progress, should_stop)
+    if should_stop and should_stop():
+        return result
+    try:
+        floating = _fetch_section("?bonds_variable=1", progress, should_stop)
+    except SmartLabError as exc:
+        log.warning("Рейтинги флоатеров недоступны: %s", exc)
+        return result
+    for isin, row in floating.items():
+        if isin not in result:
+            result[isin] = row
+        elif not result[isin].get("rating") and row.get("rating"):
+            result[isin]["rating"] = row["rating"]
+    log.info("Smart-Lab: после загрузки флоатеров %d выпусков", len(result))
     return result
 
 

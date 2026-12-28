@@ -23,15 +23,16 @@ COLUMNS = [
     ("Мес.", "months"),
     ("Цена, %", "price"),
     ("Дох. к погашению", "ytm"),
-    ("Реал. дох.", "real_yield"),
+    ("Аск", "ask"),
+    ("Бид", "bid"),
+    ("Сделка", "trade_time"),
+    ("Тек. дох.", "real_yield"),
     ("Купон %", "coupon_rate"),
     ("Частота", "freq"),
     ("Номинал", "face_value"),
     ("Валюта", "face_unit"),
     ("Изм. %", "change_pct"),
-    ("Бид", "bid"),
     ("Об.бид", "bid_volume"),
-    ("Аск", "ask"),
     ("Об.аск", "ask_volume"),
     ("Обновлено", "updated"),
 ]
@@ -49,13 +50,13 @@ FREQ_TEXT = {1: "Раз в год", 2: "2 раза в год", 3: "3 раза в
              6: "6 раз в год", 12: "Ежемесячно"}
 
 TOOLTIPS = {
-    "ytm": "Эффективная доходность к погашению, % годовых. Считается по текущей цене;\n"
-           "если данных для расчёта нет — берётся оценка MOEX или Smart-Lab.\n"
-           "Значения выше 100% не показываются (погашение через дни или дефолтная бумага).",
-    "real_yield": "Текущая доходность: годовой купон / цена покупки (аск), %.",
+    "ytm": "Доходность MOEX к погашению по последней сделке. Показывается при наличии аска.",
+    "trade_time": "Дата и время последней сделки по данным MOEX. Время обновления указано отдельно.",
+    "real_yield": "Текущая купонная доходность по аску, без учёта погашения и НКД.",
+    "coupon_rate": "Годовая ставка купона. Прочерк означает отсутствие данных о ставке.",
     "rating": "Рейтинг со Smart-Lab. Двойной щелчок — задать свой (пусто — вернуть исходный).",
-    "bid": "Лучшая цена покупки (MOEX). Заявки MOEX отдаёт только в часы торгов — вне торгов пусто.",
-    "ask": "Лучшая цена продажи (MOEX). Заявки MOEX отдаёт только в часы торгов — вне торгов пусто.",
+    "bid": "Лучшая заявка покупателя на MOEX, % от номинала.",
+    "ask": "Лучшая заявка продавца на MOEX, % от номинала.",
     "bid_volume": "Объём заявок на покупку по лучшей цене (MOEX). Вне торгов пусто.",
     "ask_volume": "Объём заявок на продажу по лучшей цене (MOEX). Вне торгов пусто.",
     "months": "Полных месяцев до погашения",
@@ -322,9 +323,18 @@ class BondTableModel(QAbstractTableModel):
                 return tip
             if key == "name":
                 return f"{bond.symbol}\nДоска: {bond.board or '—'}"
-            if key == "ytm" and bond.ytm_source:
-                extra = f"\nSmart-Lab: {bond.ytm_smartlab:.2f}%" if bond.ytm_smartlab is not None else ""
-                return f"Источник: {bond.ytm_source}{extra}"
+            if key == "ytm":
+                if not bond.ask:
+                    return "Нет предложения продавца в данных MOEX"
+                if not bond.last:
+                    return "Нет подтверждённой последней сделки"
+                if bond.ytm is None:
+                    return "Нет подтверждённой доходности к погашению от MOEX"
+                return f"{bond.ytm_source} · сделка {bond.trade_time} по цене {bond.last:g}%"
+            if key == "real_yield" and bond.real_yield is not None:
+                return f"Ставка {bond.effective_coupon_rate:g}% / аск {bond.ask:g} × 100 = {raw:.2f}%"
+            if key == "coupon_rate" and raw is not None:
+                return bond.coupon_source if bond.coupon_rate is not None else "Оценка по сумме и частоте выплат"
             if key == "rating" and bond.manual_rating:
                 return f"Ваш рейтинг (Smart-Lab: {bond.rating or '—'}). Пусто — вернуть исходный."
             return TOOLTIPS.get(key)

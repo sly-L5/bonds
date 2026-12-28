@@ -33,9 +33,10 @@ class Bond:
     ask_volume: int | None = None
     change_pct: float | None = None      # изменение цены за день, %
     updated: str = ""
+    trade_time: str = ""
 
     # Внешние оценки доходности
-    ytm_smartlab: float | None = None
+    coupon_source: str = "Ставка MOEX"
     ytm_moex: float | None = None
 
     # Рейтинг: из Smart-Lab; ручной ввод пользователя важнее
@@ -70,48 +71,44 @@ class Bond:
 
     @property
     def effective_coupon_rate(self) -> float | None:
-        """Годовой купон, % от номинала. Если известен размер купона в рублях —
-        берём его (точнее для амортизируемых и плавающих выпусков)."""
+        """Ставка из справочника имеет приоритет над приближением по выплате."""
+        if self.coupon_rate is not None:
+            return self.coupon_rate
         if self.coupon_value and self.face_value and self.coupon_freq:
             return self.coupon_value * self.coupon_freq / self.face_value * 100.0
-        return self.coupon_rate
+        return None
 
     def recalc(self) -> None:
-        """Пересчитывает YTM и текущую доходность. Вызывать после смены данных."""
-        price = self.price
+        self.ytm, self.ytm_source, self.real_yield = None, "", None
+        if not self.ask:
+            return
         coupon = self.effective_coupon_rate
-
-        computed = None
-        if price and coupon is not None and self.maturity is not None:
-            computed = yield_to_maturity(
-                price, coupon, self.coupon_freq, self.maturity, next_coupon=self.next_coupon,
-            )
-        candidates = (
-            (computed, "расчёт по цене"),
-            (self.ytm_moex, "MOEX"),
-            (self.ytm_smartlab, "Smart-Lab"),
-        )
-        self.ytm, self.ytm_source = None, ""
-        for value, source in candidates:
-            if value is not None and abs(value) <= MAX_SANE_YTM:
-                self.ytm, self.ytm_source = value, source
-                break
-
-        # Текущая доходность: годовой купон / цена покупки (аск, если его нет — цена)
-        buy = self.ask or price
-        if coupon is not None and buy:
-            self.real_yield = round(coupon / buy * 100.0, 2)
-        else:
-            self.real_yield = None
+        if coupon is not None:
+            self.real_yield = round(coupon / self.ask * 100.0, 2)
+        if not self.last:
+            return
+        if self.board != "DEMO":
+            # В боевом режиме используем только биржевую доходность последней сделки.
+            if self.ytm_moex is not None and abs(self.ytm_moex) <= MAX_SANE_YTM:
+                self.ytm, self.ytm_source = self.ytm_moex, "MOEX"
+            return
+        if coupon is not None and self.maturity:
+            estimate = yield_to_maturity(self.last, coupon, self.coupon_freq, self.maturity,
+                                         next_coupon=self.next_coupon)
+            if estimate is not None and abs(estimate) <= MAX_SANE_YTM:
+                self.ytm, self.ytm_source = estimate, "расчёт по цене"
 
     # --- обновления ---
     def apply_quote(self, q: dict) -> bool:
         """Применяет котировку. True, если что-то изменилось."""
         changed = False
-        for key in ("bid", "ask", "last", "bid_volume", "ask_volume", "change_pct", "updated"):
+        for key in ("bid", "ask", "last", "bid_volume", "ask_volume", "change_pct", "updated", "trade_time"):
             if key in q and getattr(self, key) != q[key]:
                 setattr(self, key, q[key])
                 changed = True
+        if "last" in q and "moex_yield" not in q and self.ytm_moex is not None:
+            self.ytm_moex = None
+            changed = True
         if "moex_yield" in q and q["moex_yield"] != self.ytm_moex:
             self.ytm_moex = q["moex_yield"]
             changed = True

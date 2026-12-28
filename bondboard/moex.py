@@ -28,7 +28,7 @@ SECURITY_COLUMNS = (
     "OFFERDATE,LISTLEVEL"
 )
 MARKET_COLUMNS = (
-    "SECID,BID,OFFER,BIDDEPTH,OFFERDEPTH,LAST,LCURRENTPRICE,"
+    "SECID,BID,OFFER,BIDDEPTH,OFFERDEPTH,LAST,NUMTRADES,TIME,"
     "LASTCHANGEPRCNT,YIELD,UPDATETIME,TRADINGSTATUS"
 )
 
@@ -105,11 +105,20 @@ def parse_securities(payload: dict) -> dict[str, dict]:
 def parse_market(payload: dict) -> dict[str, dict]:
     """Котировки: {SECID: {bid, ask, last, ...}}. Нулевые цены считаются отсутствием."""
     result: dict[str, dict] = {}
+    yields = {row["SECID"]: row for row in _rows(payload.get("marketdata_yields")) if row.get("SECID")}
     for d in _rows(payload.get("marketdata")):
         secid = d.get("SECID")
         if not secid:
             continue
-        last = positive(d.get("LAST")) or positive(d.get("LCURRENTPRICE"))
+        last = positive(d.get("LAST"))
+        if "NUMTRADES" in d and not positive(d["NUMTRADES"]):
+            last = None
+        info = yields.get(secid, {})
+        matched = last is not None and last == positive(info.get("PRICE"))
+        moment = str(info.get("TRADEMOMENT") or "") if matched else ""
+        rate = num(d.get("YIELD")) if last else None
+        if not matched or info.get("YIELDDATETYPE") != "MATDATE":
+            rate = None
         result[secid] = {
             "bid": positive(d.get("BID")),
             "ask": positive(d.get("OFFER")),
@@ -117,7 +126,8 @@ def parse_market(payload: dict) -> dict[str, dict]:
             "ask_volume": _volume(d.get("OFFERDEPTH")),
             "last": last,
             "change_pct": num(d.get("LASTCHANGEPRCNT")) if last else None,
-            "moex_yield": positive(d.get("YIELD")),
+            "moex_yield": rate,
+            "trade_time": (moment or str(d.get("TIME") or "")) if last else "",
             "updated": str(d.get("UPDATETIME") or ""),
         }
     return result
@@ -154,7 +164,9 @@ def fetch_market(session: requests.Session | None = None) -> dict[str, dict]:
     result: dict[str, dict] = {}
     for board in BOARDS:
         payload = _get_json(session, URL.format(board=board), {
-            "iss.meta": "off", "iss.only": "marketdata", "marketdata.columns": MARKET_COLUMNS,
+            "iss.meta": "off", "iss.only": "marketdata,marketdata_yields",
+            "marketdata.columns": MARKET_COLUMNS,
+            "marketdata_yields.columns": "SECID,PRICE,YIELDDATETYPE,TRADEMOMENT",
         }, f"MOEX котировки {board}")
         parsed = parse_market(payload)
         log.debug("MOEX котировки %s: разобрано %d записей", board, len(parsed))

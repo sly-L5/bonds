@@ -19,14 +19,14 @@ from .table_model import COLUMNS, KEYS, BondFilterProxy, BondTableModel
 
 log = log_module.get("ui")
 
-DEFAULT_YTM = 15.0
+DEFAULT_YTM = 0.0
 MAX_MONTHS = 1200
 ALL_RATINGS = "(все)"
 PAYOUTS = {"all": (), "monthly": (12,), "quarterly": (4,), "both": (12, 4)}
 
 COLUMN_WIDTHS = {
     "name": 210, "isin": 125, "rating": 80, "maturity": 105, "months": 60,
-    "ytm": 165, "real_yield": 95, "coupon_rate": 90, "freq": 120, "face_value": 85,
+    "trade_time": 175, "ytm": 180, "real_yield": 95, "coupon_rate": 90, "freq": 120, "face_value": 85,
     "face_unit": 80, "price": 105, "change_pct": 80, "bid": 90, "bid_volume": 80,
     "ask": 90, "ask_volume": 80, "updated": 90,
 }
@@ -36,7 +36,7 @@ class MainWindow(QMainWindow):
     def __init__(self, demo: bool = False, log_file=None) -> None:
         super().__init__()
         self.log_file = log_file
-        self.setWindowTitle("BondBoard — облигации")
+        self.setWindowTitle("BondBoard 1.1 — облигации")
         self.resize(1500, 820)
         self.demo = demo
         self._secret = settings.load_secret()
@@ -315,7 +315,10 @@ class MainWindow(QMainWindow):
 
     def _update_count(self) -> None:
         total, shown = self.model.rowCount(), self.proxy.rowCount()
-        self.count_label.setText(f"Показано {shown} из {total}" if total else "")
+        text = f"Показано {shown} из {total}" if total else ""
+        if total and not shown and self.ytm_filter.value():
+            text += " · Сбросьте YTM до 0, чтобы увидеть бумаги без доходности"
+        self.count_label.setText(text)
 
     def _update_subtitle(self) -> None:
         if self.demo:

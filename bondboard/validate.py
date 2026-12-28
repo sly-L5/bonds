@@ -144,7 +144,7 @@ def clean_quote(secid: str, q: dict, rep: Report) -> dict:
         rep.fix("change_pct", secid, v, "изменение вне ±100%")
         r["change_pct"] = None
     v = r.get("moex_yield")
-    if v is not None and not _num_in(v, 0, MAX_YIELD_PCT, strict_low=True):
+    if v is not None and (v == 0 or not _num_in(v, -100, MAX_YIELD_PCT)):
         rep.fix("moex_yield", secid, v, "доходность вне диапазона")
         r["moex_yield"] = None
     return r

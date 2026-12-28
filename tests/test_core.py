@@ -128,7 +128,10 @@ class MoexTests(unittest.TestCase):
              7.1, 182, 35.4, "2027-05-26", 56.8],
             ["PERP", "TQCB", "RU000PERP", "Бессрочная", 1000, "SUR", "0000-00-00", None, None, None, None, None],
         ]}}
-    MKT = {"marketdata": {
+    MKT = {"marketdata_yields": {
+        "columns": ["SECID", "PRICE", "YIELDDATETYPE", "TRADEMOMENT"],
+        "data": [["SU26238RMFS4", 56.8, "MATDATE", "2026-10-08 18:25:00"]]},
+        "marketdata": {
         "columns": ["SECID", "BID", "OFFER", "BIDDEPTH", "OFFERDEPTH", "LAST", "LCURRENTPRICE",
                     "LASTCHANGEPRCNT", "YIELD", "UPDATETIME"],
         "data": [
@@ -185,7 +188,7 @@ class BuildBondsTests(unittest.TestCase):
         closed = {"A": {"bid": None, "ask": None}, "B": {"bid": None, "ask": None}}
         n, note = book_note(closed)
         self.assertEqual(n, 0)
-        self.assertIn("торги закрыты", note)
+        self.assertIn("нет заявок", note)
         self.assertEqual(book_note({"A": {"bid": 99.0, "ask": None}}), (1, ""))
 
     def test_finam_whitelist(self):
@@ -199,7 +202,7 @@ class BuildBondsTests(unittest.TestCase):
 
 class BondModelTests(unittest.TestCase):
     def make(self, **kw):
-        base = dict(symbol="X@MISX", isin="RU000X", face_value=1000.0, coupon_rate=10.0, coupon_freq=2,
+        base = dict(board="DEMO", symbol="X@MISX", isin="RU000X", face_value=1000.0, coupon_rate=10.0, coupon_freq=2,
                     maturity=date.today() + timedelta(days=900), last=95.0, ask=95.5)
         base.update(kw)
         return Bond(**base)
@@ -210,11 +213,30 @@ class BondModelTests(unittest.TestCase):
         self.assertEqual(b.ytm_source, "расчёт по цене")
         self.assertAlmostEqual(b.real_yield, round(10.0 / 95.5 * 100, 2))
 
-    def test_fallback_to_external_ytm(self):
-        b = self.make(coupon_rate=None, ytm_smartlab=17.0)
-        self.assertEqual((b.ytm, b.ytm_source), (17.0, "Smart-Lab"))
-        b2 = self.make(coupon_rate=None, ytm_smartlab=17.0, ytm_moex=16.0)
-        self.assertEqual(b2.ytm_source, "MOEX")
+    def test_moex_coupon_and_yield(self):
+        for rate, cash in [(8.8, 21.94), (17.95, 44.75)]:
+            b = self.make(board="TQCB", coupon_rate=rate, coupon_value=cash, coupon_freq=4,
+                          ytm_moex=9.9)
+            self.assertEqual(b.effective_coupon_rate, rate)
+            self.assertEqual((b.ytm, b.ytm_source), (9.9, "MOEX"))
+            b.apply_quote({"ask": None})
+            self.assertIsNone(b.ytm)
+            self.assertIsNone(b.real_yield)
+            b.apply_quote({"ask": 100, "last": None})
+            self.assertIsNone(b.ytm)
+            self.assertEqual(b.real_yield, rate)
+
+    def test_previous_price_cannot_supply_yield(self):
+        b = self.make(board="TQCB", last=None, ask=None, prev_price=85, ytm_moex=30)
+        self.assertIsNone(b.ytm)
+        self.assertIsNone(b.real_yield)
+
+    def test_market_requires_matching_maturity_quote(self):
+        for price, kind in [(99, "MATDATE"), (56.8, "OFFERDATE")]:
+            payload = dict(MoexTests.MKT, marketdata_yields={
+                "columns": ["SECID", "PRICE", "YIELDDATETYPE"],
+                "data": [["SU26238RMFS4", price, kind]]})
+            self.assertIsNone(moex.parse_market(payload)["SU26238RMFS4"]["moex_yield"])
 
     def test_apply_quote_recalculates(self):
         b = self.make()
@@ -224,10 +246,7 @@ class BondModelTests(unittest.TestCase):
         self.assertFalse(b.apply_quote({"last": 80.0}))
 
     def test_absurd_ytm_is_rejected(self):
-        b = self.make(last=0.5, ask=None, bid=None, ytm_smartlab=30.0)
-        self.assertEqual(b.ytm_source, "Smart-Lab")
-        b2 = self.make(last=0.5, ask=None, bid=None, ytm_smartlab=5000.0, ytm_moex=900.0)
-        self.assertIsNone(b2.ytm)
+        self.assertIsNone(self.make(board="TQCB", ytm_moex=900).ytm)
 
     def test_manual_rating_wins(self):
         b = self.make(rating="BB")
@@ -251,7 +270,7 @@ class TableModelTests(unittest.TestCase):
         mat = date.today() + timedelta(days=1000)
 
         def b(sym, isin, rating, last):
-            return Bond(symbol=sym, name=sym, isin=isin, face_value=1000.0, coupon_rate=15.0,
+            return Bond(board="DEMO", symbol=sym, name=sym, isin=isin, face_value=1000.0, coupon_rate=15.0,
                         coupon_freq=2, maturity=mat, last=last, ask=last, rating=rating)
         self.model.set_bonds([b("A@MISX", "RU1", "AAA", 90.0), b("B@MISX", "RU2", "B", 90.0),
                               b("C@MISX", "RU3", "", 90.0), b("D@MISX", "RU4", "BBB", 130.0)])
